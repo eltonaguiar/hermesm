@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""Hermes CLI menu: launch Hermes dashboard/gateway commands from a menu."""
+
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+MSIX_PACKAGE = "NousResearchInc.HermesAgent"
+API_PORT = 8642
+WHATSAPP_BRIDGE_PORT = 3002
+HERMES_HOME = os.environ.get("HERMES_HOME") or os.path.join(
+    os.environ.get("LOCALAPPDATA", r"C:\Users\zerou\AppData\Local"), "hermes",
+)
+# Kept next to this script; the fix command prints its path so the same repair
+# can be replayed by hand.
+WHATSAPP_HELPER_DOC = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "WHATSAPP_FIX_HELPER.md")
+WHATSAPP_NPM_TIMEOUT = 600
+# App execution alias: runs the Microsoft Store build with package identity, so
+# the desktop app accepts it. The payload binaries under WindowsApps are not
+# directly executable from outside the package.
+STORE_ALIAS = os.path.join(
+    os.environ.get("LOCALAPPDATA", r"C:\Users\zerou\AppData\Local"),
+    "Microsoft", "WindowsApps", "hermes.exe",
+)
+
+
+def _capture(cmd_parts, timeout=30):
+    """Run a command and return its stripped stdout ("" when it fails)."""
+    try:
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (result.stdout or "").strip()
+
+
+def _powershell(script, timeout=30):
+    return _capture(["powershell", "-NoProfile", "-Command", script], timeout=timeout)
+
+
+def store_alias():
+    """Path to the Store build's execution alias, or "" when absent."""
+    return STORE_ALIAS if os.path.exists(STORE_ALIAS) else ""
+
+
+def msix_install_location():
+    """Install root of the Microsoft Store Hermes app, or "" when absent."""
+    out = _powershell("(Get-AppxPackage %s).InstallLocation" % MSIX_PACKAGE)
+    return out.splitlines()[0].strip() if out else ""
+
+
+def port_listener_pid(port):
+    """PID listening on *port*, or None."""
+    for line in _capture(["netstat", "-ano"]).splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        if parts[3].upper() != "LISTENING" or not parts[1].endswith(":%d" % port):
+            continue
+        if parts[4].isdigit():
+            return int(parts[4])
+    return None
+
+
+def process_image_path(pid):
+    return _powershell(
+        "Get-CimInstance Win32_Process -Filter 'ProcessId=%d' | "
+        "Select-Object -ExpandProperty ExecutablePath" % pid
+    )
+
+
+def store_gateway_owns(port=API_PORT):
+    """True when the port is held by the Store app's bundled gateway."""
+    pid = port_listener_pid(port)
+    if pid is None:
+        return False
+    return "\\windowsapps\\" in process_image_path(pid).lower()
+
+
+def port_is_listening(port, host="127.0.0.1", timeout=0.5):
+    """True when *host:port* accepts TCP connections right now."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except (ConnectionRefusedError, OSError, TimeoutError):
+        return False
+
+
+def describe_port_holder(port):
+    """Return 'PID: image_path' for the listener on *port*, or 'free'."""
+    pid = port_listener_pid(port)
+    if pid is None:
+        return "free"
+    path = process_image_path(pid)
+    return "PID %d (%s)" % (pid, path or "unknown")
+
+
+def store_app_aumid():
+    """Application user model ID used to launch the Store app."""
+    script = (
+        "$p = Get-AppxPackage %s; "
+        "$id = (Get-AppxPackageManifest $p).Package.Applications.Application.Id; "
+        "if ($id -is [array]) { $id = $id[0] }; "
+        "Write-Output ($p.PackageFamilyName + '!' + $id)" % MSIX_PACKAGE
+    )
+    out = _powershell(script)
+    return out.splitlines()[0].strip() if out else ""
+
+
+def open_store_app():
+    """Launch the Store app, which starts and supervises its own gateway."""
+    aumid = store_app_aumid()
+    if not aumid:
+        return False
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Start-Process 'shell:AppsFolder\\\\%s'" % aumid],
+            capture_output=True, text=True, timeout=30,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def gateway_cmd_parts(action):
+    """Gateway command for the build that owns the port.
+
+    The Store build is driven through its execution alias; the checkout's own
+    ``hermes`` is only used when the Store app is not installed, because the
+    app rejects a gateway from a different checkout.
+    """
+    alias = store_alias()
+    if alias:
+        return [alias, "-p", "default"] + list(action)
+    return ["hermes", "-p", "default"] + list(action)
+
+
+def check_port_conflicts():
+    """Report what's holding the API and WhatsApp bridge ports before a restart."""
+    print("\n-- Port conflict check --")
+    api_holder = describe_port_holder(API_PORT)
+    wa_port = configured_bridge_port()
+    wa_holder = describe_port_holder(wa_port)
+    print("API port %d: %s" % (API_PORT, api_holder))
+    print("WhatsApp bridge port %d: %s" % (wa_port, wa_holder))
+    problems = []
+    if api_holder != "free" and "windowsapps" not in str(process_image_path(port_listener_pid(API_PORT)) or "").lower():
+        problems.append("Port %d held by non-Hermes process: %s" % (API_PORT, api_holder))
+    if wa_holder != "free":
+        problems.append("WhatsApp bridge port %d held by: %s" % (wa_port, wa_holder))
+    return problems
+
+
+def wait_for_port_listening(port, timeout=30, host="127.0.0.1"):
+    """Poll *host:port* until it accepts connections or *timeout* seconds pass."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if port_is_listening(port, host):
+            return True
+        time.sleep(1)
+    return False
+
+
+def run_hermes_command(title, cmd_parts):
+    """Run a hermes command and wait before returning to the menu."""
+    print("\n-- " + title + " --")
+    print("Launching: " + " ".join(cmd_parts))
+    try:
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=120)
+        out = (result.stdout or "").strip()
+        err = (result.stderr or "").strip()
+        if out:
+            print(out)
+        if err:
+            print(err)
+        if result.returncode not in (0, 1):
+            print("Command exited with code %d" % result.returncode)
+    except FileNotFoundError:
+        print("Error: 'hermes' command not found. Install Hermes Agent first.")
+    except subprocess.TimeoutExpired:
+        print("Error: command timed out after 120s.")
+    except subprocess.CalledProcessError as e:
+        print("Error: command exited with code %d" % e.returncode)
+    input("\nPress Enter to return to menu...")
+
+
+def run_gateway_detached(cmd_parts, log_path, timeout=120):
+    """Run a gateway command fully detached from this console.
+
+    Why: subprocess.run() inherits the menu's console. On Windows, closing that
+    console window delivers CTRL_CLOSE_EVENT to every process attached to it,
+    so the freshly started gateway dies with the menu. DETACHED_PROCESS plus
+    CREATE_NEW_PROCESS_GROUP gives the child no console of its own, and
+    redirecting stdio to a file keeps its output readable.
+    """
+    import time
+
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    with open(log_path, "ab") as lf:
+        lf.write(("\n=== %s ===\n" % time.strftime("%Y-%m-%d %H:%M:%S")).encode("utf-8", "replace"))
+        lf.flush()
+        proc = subprocess.Popen(
+            cmd_parts,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            creationflags=flags,
+            close_fds=True,
+        )
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        time.sleep(0.5)
+    return proc.returncode, log_path
+
+
+def run_gateway_command(title, action):
+    """Run a gateway action with the build that owns (or may own) the port.
+
+    Hardened: checks port conflicts before restarting, runs the command
+    detached so closing this window cannot kill the gateway, and verifies the
+    API port is actually listening afterward.
+    """
+    print("\n-- " + title + " --")
+    cmd_parts = gateway_cmd_parts(action)
+    print("Launching (detached): " + " ".join(cmd_parts))
+    if not store_alias() and msix_install_location():
+        print("The Store build's alias was not found; relaunching the app instead.")
+        if open_store_app():
+            print("Relaunched the Store app.")
+        else:
+            print("Could not relaunch the Store app; start it from the Start menu.")
+        input("\nPress Enter to return to menu...")
+        return
+    is_restart = action and action[0] == "restart"
+    if is_restart:
+        problems = check_port_conflicts()
+        for p in problems:
+            print("WARNING: " + p)
+    log_path = os.path.join(HERMES_HOME, "logs", "menu-gateway.log")
+    try:
+        code, log_path = run_gateway_detached(cmd_parts, log_path, timeout=120)
+        print("Command finished with exit code %s" % code)
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                tail = [ln.rstrip("\n") for ln in fh.readlines()[-25:]]
+            if tail:
+                print("-- output (tail) --")
+                for ln in tail:
+                    print(ln)
+                print("-- full log: %s --" % log_path)
+        except OSError:
+            pass
+        if code not in (0, 1, None):
+            print("Command exited with code %s" % code)
+    except FileNotFoundError:
+        print("Error: 'hermes' command not found. Install Hermes Agent first.")
+        input("\nPress Enter to return to menu...")
+        return
+
+    except subprocess.TimeoutExpired:
+        print("Error: command timed out after 120s.")
+        input("\nPress Enter to return to menu...")
+        return
+    except subprocess.CalledProcessError as e:
+        print("Error: command exited with code %d" % e.returncode)
+
+    if is_restart:
+        print("\n-- Post-restart verification --")
+        if wait_for_port_listening(API_PORT, timeout=30):
+            print("✓ API server listening on http://127.0.0.1:%d" % API_PORT)
+            wa_port = configured_bridge_port()
+            wa_ok = port_is_listening(wa_port)
+            print("WhatsApp bridge port %d: %s" % (wa_port, "listening" if wa_ok else "not listening"))
+        else:
+            print("✗ API server NOT listening on http://127.0.0.1:%d after 30s" % API_PORT)
+            print("The restart may have failed. Check gateway.log for details.")
+    input("\nPress Enter to return to menu...")
+
+
+def hermes_agent_dir():
+    """Checkout that holds the PM modules and the bridge sources."""
+    return os.path.join(HERMES_HOME, "hermes-agent")
+
+
+def whatsapp_bridge_dir():
+    """Bridge directory Hermes resolves first, else the legacy HERMES_HOME copy."""
+    for candidate in (
+        os.path.join(hermes_agent_dir(), "scripts", "whatsapp-bridge"),
+        os.path.join(HERMES_HOME, "scripts", "whatsapp-bridge"),
+    ):
+        if os.path.isfile(os.path.join(candidate, "package.json")):
+            return candidate
+    return ""
+
+
+def package_json_hash(bridge_dir):
+    """First 16 hex chars of sha256(package.json) — the stamp the adapter writes."""
+    with open(os.path.join(bridge_dir, "package.json"), "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()[:16]
+
+
+def stamp_path(bridge_dir):
+    return os.path.join(bridge_dir, "node_modules", ".hermes-pkg-hash")
+
+
+def read_stamp(bridge_dir):
+    try:
+        with open(stamp_path(bridge_dir), "r", encoding="utf-8-sig") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _load_pm_modules():
+    """Import PM from the checkout so the menu uses the same npm as the gateway."""
+    agent = hermes_agent_dir()
+    if not os.path.isdir(agent):
+        raise RuntimeError("Hermes checkout not found at %s" % agent)
+    if agent not in sys.path:
+        sys.path.insert(0, agent)
+    os.environ.setdefault("HERMES_HOME", HERMES_HOME)
+    import pm
+    from hermes_constants import find_node_executable, with_hermes_node_path
+    return pm, find_node_executable, with_hermes_node_path
+
+
+def ensure_pm_npm():
+    """Return PM's npm, selecting/healing the package when PM reports none."""
+    pm, find_node_executable, _ = _load_pm_modules()
+    npm = find_node_executable("npm")
+    if not npm:
+        pm.ensure("npm")
+        npm = find_node_executable("npm")
+    if not npm:
+        installed = pm.installed_package("npm")
+        if installed is not None and installed.binary is not None:
+            npm = str(installed.binary)
+    return npm or ""
+
+
+def node_modules_ready(bridge_dir):
+    """True when the stamp matches package.json, so the adapter skips npm install."""
+    return (os.path.isdir(os.path.join(bridge_dir, "node_modules"))
+            and read_stamp(bridge_dir) == package_json_hash(bridge_dir))
+
+
+def _tail(text, limit=1200):
+    return (text or "").strip()[-limit:]
+
+
+def verify_bridge_deps(bridge_dir, env):
+    """Import every declared dependency with the managed Node the bridge uses."""
+    try:
+        _, find_node_executable, _ = _load_pm_modules()
+        node = find_node_executable("node") or "node"
+    except Exception:
+        node = "node"
+    try:
+        with open(os.path.join(bridge_dir, "package.json"), "r", encoding="utf-8-sig") as fh:
+            names = sorted((json.load(fh).get("dependencies") or {}).keys())
+    except (OSError, ValueError):
+        names = []
+    if not names:
+        return True
+    script = (
+        "for (const m of %s) {"
+        " try { await import(m) }"
+        " catch (e) { console.log('MISSING ' + m + ' (' + (e.code || e.message) + ')'); process.exitCode = 1 }"
+        " }" % json.dumps(names)
+    )
+    try:
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            cwd=bridge_dir, capture_output=True, text=True, timeout=120, env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("Could not verify modules with Node: %s" % exc)
+        return False
+    out = _tail((result.stdout or "") + (result.stderr or ""))
+    if out:
+        print(out)
+    return result.returncode == 0
+
+
+def configured_bridge_port():
+    """bridge_port from config.yaml (first match), else the menu default."""
+    try:
+        with open(os.path.join(HERMES_HOME, "config.yaml"), "r", encoding="utf-8-sig") as fh:
+            for line in fh:
+                match = re.match(r"\s*bridge_port:\s*(\d+)", line)
+                if match:
+                    return int(match.group(1))
+    except OSError:
+        pass
+    return WHATSAPP_BRIDGE_PORT
+
+
+def whatsapp_gateway_state():
+    """(state, error_code) the gateway recorded for WhatsApp, or ("", "")."""
+    try:
+        with open(os.path.join(HERMES_HOME, "gateway_state.json"), "r", encoding="utf-8-sig") as fh:
+            platform = (json.load(fh).get("platforms") or {}).get("whatsapp") or {}
+    except (OSError, ValueError):
+        return "", ""
+    return platform.get("state") or "", platform.get("error_code") or ""
+
+
+def restart_gateway_for_whatsapp(assume_yes=True):
+    """Restart the gateway build that owns the profile, then wait for a bridge."""
+    print("\n-- Restarting gateway --")
+    cmd_parts = gateway_cmd_parts(["gateway", "restart"] + (["-y"] if assume_yes else []))
+    print("Launching: " + " ".join(cmd_parts))
+    try:
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("Restart failed to run: %s" % exc)
+        return False
+    for stream in (result.stdout, result.stderr):
+        text = _tail(stream)
+        if text:
+            print(text)
+    if result.returncode != 0:
+        print("Restart exited with code %d" % result.returncode)
+        return False
+    port = configured_bridge_port()
+    print("\n-- Post-restart verification --")
+    if not wait_for_port_listening(port, timeout=60):
+        print("✗ No WhatsApp bridge listening on 127.0.0.1:%d after 60s" % port)
+        return False
+    print("✓ WhatsApp bridge listening on 127.0.0.1:%d" % port)
+    state, error = whatsapp_gateway_state()
+    print("Gateway reports WhatsApp: %s%s" % (
+        state or "unknown", " (%s)" % error if error else ""))
+    return state == "connected"
+
+
+def fix_whatsapp(restart=False, interactive=True):
+    """Repair the bridge npm install (PM npm, deps, stamp) and optionally restart."""
+    print("\n-- FIX WHATSAPP BRIDGE --")
+    print("Step-by-step reference: " + WHATSAPP_HELPER_DOC)
+    bridge_dir = whatsapp_bridge_dir()
+    if not bridge_dir:
+        print("✗ No WhatsApp bridge directory under " + HERMES_HOME)
+        print("  Expected: <HERMES_HOME>/hermes-agent/scripts/whatsapp-bridge")
+        return False
+    print("\nBridge directory: " + bridge_dir)
+
+    try:
+        npm = ensure_pm_npm()
+    except Exception as exc:
+        print("✗ PM could not provide npm: %s" % exc)
+        print("  Remediation: run `hermes pm install`, then retry (see the helper doc).")
+        return False
+    if not npm:
+        print("✗ PM still reports no npm binary.")
+        print("  Remediation: run `hermes pm install`, then retry (see the helper doc).")
+        return False
+    print("✓ npm: " + npm)
+
+    try:
+        _, _, with_hermes_node_path = _load_pm_modules()
+        env = with_hermes_node_path()
+    except Exception as exc:
+        print("✗ Could not compose the Hermes Node environment: %s" % exc)
+        return False
+
+    print("\nInstalling bridge dependencies...")
+    try:
+        result = subprocess.run(
+            [npm, "install", "--no-audit", "--no-fund"],
+            cwd=bridge_dir, capture_output=True, text=True, timeout=WHATSAPP_NPM_TIMEOUT,
+            env=env, encoding="utf-8", errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        print("✗ npm install timed out after %ds" % WHATSAPP_NPM_TIMEOUT)
+        return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("✗ npm install could not run: %s" % exc)
+        return False
+    output = _tail((result.stderr or "") + "\n" + (result.stdout or ""))
+    if output.strip():
+        print(output)
+    if result.returncode != 0:
+        print("✗ npm install failed with code %d" % result.returncode)
+        print("  Helper doc: " + WHATSAPP_HELPER_DOC)
+        return False
+    print("✓ npm install completed")
+
+    try:
+        stamp = package_json_hash(bridge_dir)
+        os.makedirs(os.path.dirname(stamp_path(bridge_dir)), exist_ok=True)
+        with open(stamp_path(bridge_dir), "w", encoding="utf-8") as fh:
+            fh.write(stamp)
+        print("✓ Dependency stamp written: " + stamp)
+    except OSError as exc:
+        print("! Could not write dependency stamp: %s" % exc)
+
+    print("\nVerifying bridge modules...")
+    if verify_bridge_deps(bridge_dir, env):
+        print("✓ All declared bridge dependencies import")
+    else:
+        print("✗ Some bridge dependencies failed to import (see above)")
+
+    if restart:
+        return restart_gateway_for_whatsapp(assume_yes=True)
+
+    state, error = whatsapp_gateway_state()
+    print("\nGateway reports WhatsApp: %s%s" % (
+        state or "unknown", " (%s)" % error if error else ""))
+    if state != "connected":
+        print("The gateway keeps the platform parked until it restarts.")
+        if interactive:
+            answer = input("Restart the gateway now? [Y/n]: ").strip().lower()
+            if answer in ("", "y", "yes"):
+                return restart_gateway_for_whatsapp(assume_yes=True)
+        else:
+            print("Re-run with --restart to do that now:")
+            print("  hermesm fix-whatsapp --restart")
+    return True
+
+
+def fix_whatsapp_menu():
+    fix_whatsapp(restart=False, interactive=True)
+    input("\nPress Enter to return to menu...")
+
+
+def show_commands(items):
+    """Display each menu option and the command it would run."""
+    print("\n" + "=" * 40)
+    print("  Menu Options and Commands")
+    print("=" * 40)
+    for idx, item in enumerate(items, start=1):
+        print("  [%d] %s" % (idx, item["label"]))
+        print("       -> %s" % item["cmd"])
+    print("  [X] Show this help")
+    print("  [0] Exit")
+    print("=" * 40)
+    input("\nPress Enter to return to menu...")
+
+
+def quit_app():
+    print("\nExiting...\n")
+    return False
+
+
+def show_aliases():
+    """Display the known command aliases for launching this menu."""
+    print("\n" + "=" * 40)
+    print("  Launch Aliases")
+    print("=" * 40)
+    print("  hermesmenu   -> launch Hermes Menu")
+    print("  hermesm      -> launch Hermes Menu")
+    print("  hermes_menu  -> launch Hermes Menu")
+    print("=" * 40)
+    input("\nPress Enter to return to menu...")
+
+
+def show_how_it_works():
+    """Explain how the bare-command aliases work."""
+    print("\n" + "=" * 40)
+    print("  How the aliases work")
+    print("=" * 40)
+    print("  1. Your PATH includes: C:/Users/zerou/bin")
+    print("  2. Three wrapper scripts live there:")
+    print("       bin/hermesmenu")
+    print("       bin/hermesm")
+    print("       bin/hermes_menu")
+    print("  3. Each wrapper runs: python hermes_menu.py")
+    print("     (or hermesm.py / hermesmenu.py)")
+    print("  4. So typing just 'hermesmenu' launches the menu")
+    print("     without needing 'python <script>.py'.")
+    print("=" * 40)
+    input("\nPress Enter to return to menu...")
+
+
+def print_menu(title, items):
+    print("\n" + "=" * 40)
+    print("  " + title)
+    print("=" * 40)
+    for idx, item in enumerate(items, start=1):
+        print("  [%d] %s" % (idx, item["label"]))
+    print("  [X] Show commands")
+    print("  [Y] Show aliases")
+    print("  [Z] How aliases work")
+    print("  [0] Exit")
+    print("=" * 40)
+
+
+def run_menu(title, items):
+    while True:
+        print_menu(title, items)
+        choice = input("Select an option: ").strip()
+        if choice.upper() == "X":
+            show_commands(items)
+            continue
+        if choice.upper() == "Y":
+            show_aliases()
+            continue
+        if choice.upper() == "Z":
+            show_how_it_works()
+            continue
+        if not choice.isdigit():
+            print("Invalid input. Enter a number, X, or 0.")
+            continue
+        choice = int(choice)
+        if choice == 0:
+            return quit_app()
+        if 1 <= choice <= len(items):
+            item = items[choice - 1]
+            handler = item.get("handler")
+            if handler:
+                handler()
+            else:
+                run_hermes_command(item["label"], item["cmd_parts"])
+        else:
+            print("Option out of range. Try again.")
+
+
+def start_web_server():
+    """Restart the Hermes gateway so external agents can talk to Hermes via
+    OpenAI-compatible HTTP on 127.0.0.1:8642."""
+    print("\n-- HERMES WEB SERVER (LET OTHERS TALK) --")
+    print("API endpoint: http://127.0.0.1:%d/v1" % API_PORT)
+    print("Auth: Bearer <API_SERVER_KEY from .env>")
+    run_gateway_command("HERMES WEB SERVER (LET OTHERS TALK) 127.0.0.1:8642",
+                        ["gateway", "restart"])
+
+def run_dashboard_command():
+    """Launch the Hermes dashboard and show the access URL."""
+    print("\n-- Run Hermes Dashboard --")
+    print("Launching: hermes dashboard --host 0.0.0.0")
+    print("\n📱 Dashboard URL: http://127.0.0.1:9119/")
+    print("🔐 Sign-in required: use your Hermes dashboard username & password")
+    print("   (the dashboard uses basic auth — see config.yaml dashboard.basic_auth)")
+    try:
+        subprocess.run(["hermes", "dashboard", "--host", "0.0.0.0"], check=True)
+    except FileNotFoundError:
+        print("Error: 'hermes' command not found. Install Hermes Agent first.")
+    except subprocess.CalledProcessError as e:
+        print("Error: command exited with code %d" % e.returncode)
+    input("\nPress Enter to return to menu...")
+
+def restart_desktop_app():
+    """Kill redundant Hermes Agent desktop processes and relaunch hermes desktop."""
+    print("\n-- Restart Hermes Desktop App --")
+    print("Killing redundant 'Hermes Agent.exe' processes (gateway hermes.exe is left running)...")
+    try:
+        result = subprocess.run(["taskkill", "/F", "/IM", "Hermes Agent.exe"], capture_output=True, text=True)
+        out = (result.stdout or "").strip()
+        err = (result.stderr or "").strip()
+        if out:
+            print(out)
+        if err:
+            print(err)
+        if result.returncode not in (0, 128):
+            print("taskkill exited with code %d (128 = no matching processes, usually fine)." % result.returncode)
+    except FileNotFoundError:
+        print("taskkill not available.")
+    except Exception as e:
+        print("Error killing Hermes Agent: %s" % e)
+
+    print("\nRelaunching: hermes desktop")
+    try:
+        subprocess.run(["hermes", "desktop"], check=True)
+    except FileNotFoundError:
+        print("Error: 'hermes' command not found. Install Hermes Agent first.")
+    except subprocess.CalledProcessError as e:
+        print("Error: hermes desktop exited with code %d" % e.returncode)
+    input("\nPress Enter to return to menu...")
+
+
+def main():
+    args = [a for a in sys.argv[1:]]
+    if args:
+        command = args[0].strip().lower()
+        if command in ("fix-whatsapp", "fixwhatsapp", "whatsapp-fix"):
+            restart = any(a in ("-r", "--restart") for a in args[1:])
+            raise SystemExit(0 if fix_whatsapp(restart=restart, interactive=False) else 1)
+        if command in ("-h", "--help", "help"):
+            print("Usage: hermesm [fix-whatsapp [--restart]]")
+            print("  (no arguments)         interactive menu")
+            print("  fix-whatsapp           repair PM npm, bridge deps, dependency stamp")
+            print("  fix-whatsapp --restart repair, restart the gateway, verify /health")
+            print("Helper doc: " + WHATSAPP_HELPER_DOC)
+            return
+        print("Unknown command: %s" % args[0])
+        print("Usage: hermesm [fix-whatsapp [--restart]]")
+        raise SystemExit(2)
+    items = [
+        {
+            "label": "Run Hermes Dashboard",
+            "cmd": "hermes dashboard --host 0.0.0.0",
+            "cmd_parts": ["hermes", "dashboard", "--host", "0.0.0.0"],
+            "handler": run_dashboard_command,
+        },
+        {
+            "label": "Restart Hermes Gateway (default)",
+            "cmd": "hermes.exe -p default gateway restart (Microsoft Store build via app alias)",
+            "handler": lambda: run_gateway_command("Restart Hermes Gateway (default)", ["gateway", "restart"]),
+        },
+        {
+            "label": "Run Hermes Gateway",
+            "cmd": "hermes.exe -p default gateway run --replace (Microsoft Store build via app alias)",
+            "handler": lambda: run_gateway_command("Run Hermes Gateway", ["gateway", "run", "--replace"]),
+        },
+        {
+            "label": "Restart Hermes Desktop App",
+            "cmd": 'taskkill /F /IM "Hermes Agent.exe"; hermes desktop',
+            "handler": restart_desktop_app,
+        },
+        {
+            "label": "HERMES - WEB SERVER (LET OTHERS TALK) 127.0.0.1:8642",
+            "cmd": "hermes.exe -p default gateway restart (API server on 127.0.0.1:8642)",
+            "handler": start_web_server,
+        },
+        {
+            "label": "Fix WhatsApp bridge (npm install errors)",
+            "cmd": "hermesm fix-whatsapp  (PM npm repair, bridge npm install, stamp, optional gateway restart)",
+            "handler": fix_whatsapp_menu,
+        },
+    ]
+    run_menu("Hermes Menu", items)
+
+
+if __name__ == "__main__":
+    main()
