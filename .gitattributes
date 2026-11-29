@@ -1,0 +1,5 @@
+# Keep shell wrappers and sources LF so the `#!/bin/bash` shebangs stay valid
+# after checkout (a CRLF shebang breaks `exec python ...` in Git Bash).
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
