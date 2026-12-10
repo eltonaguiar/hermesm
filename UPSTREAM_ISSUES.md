@@ -188,6 +188,30 @@ Every `--min-messages` / `--max-messages` filter and per-session report is there
 exactly the sessions that cause the stalls. **Ask:** maintain it on append (or compute it), and add
 `sessions repair --counts` for existing stores.
 
+## Read-pool ceiling vs concurrency: reads holding the writer mutex (measured 2026-12-10)
+
+Filed as a measured follow-up on #167717. On a 2.1 GB `state.db`, one gateway process, 99
+writer-mutex hold events in 4 hours — all on *read* paths, all 40-153 s:
+
+- `_store/todo:get_latest_todo_result` 153.0 s (the same query runs in 0.003 s standalone)
+- `_store/usage:prompt_cache_generation` 144.6 s (22 events)
+- `gateway/hosted_rooms:SQLiteHostedRoomRepository.owned_rooms` 146.6 s
+- `sqlite/_holder:StoreHolder.list_meta_prefix` 48.9 s, `compact_settled_results` 46.9 s
+
+While held, other threads log `in-process writer mutex unavailable within write patience`
+for `sessions:touch_session_activity`, `update_system_prompt`, turn-lease refresh, and
+gateway `claim deferred by storage` — i.e. the chat hangs.
+
+Cause, per the vendor's own comments: `_READ_POOL_MAX = 8` connections per `state.db`
+(hard-coded, no env override, 0.5 s wait), and a permitless reader **degrades to the writer
+lock**, holding it for the whole operation. `max_concurrent_sessions` shipped at 16 against
+those 8 permits, so degradation is the steady state under load, not an edge case.
+
+**Ask:** (1) never hold the writer mutex across a read, (2) make the pool ceiling
+configurable or derive it from `max_concurrent_sessions`, (3) log what the mutex holder is
+*waiting on*, not just who holds it. Local workaround until then: lower
+`max_concurrent_sessions` to about half the pool (`hermesm stalls` shows the headroom).
+
 ## Small papercuts (include, don't file separately)
 
 - `doctor_state.py:100` advises "enable sessions.auto_prune" purely on DB size without

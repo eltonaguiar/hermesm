@@ -685,6 +685,7 @@ def restart_desktop_app():
 # --- maintenance / diagnostics -------------------------------------------------
 MAINTENANCE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance")
 SNAPSHOT_SCRIPT = os.path.join(MAINTENANCE_DIR, "health_snapshot.py")
+STALL_SCRIPT = os.path.join(MAINTENANCE_DIR, "stall_report.py")
 MAINTENANCE_SCRIPT = os.path.join(MAINTENANCE_DIR, "hermes_maintenance.ps1")
 
 
@@ -699,6 +700,30 @@ def run_health_snapshot(pause=True):
     try:
         rc = subprocess.run(
             [sys.executable, SNAPSHOT_SCRIPT, "--scratch-seconds", "10"]).returncode
+    except OSError as exc:
+        print("Error: %s" % exc)
+        rc = 1
+    if pause:
+        input("\nPress Enter to return to menu...")
+    return rc
+
+
+def run_stall_report(minutes=180, pause=True):
+    """Why a chat hung: writer-mutex holders, read-pool ceiling, config in one view.
+
+    Read-only. Answers the question the logs only hint at: a reader that cannot
+    get one of the pool's connections takes the writer mutex instead, so its read
+    blocks every write until it finishes.
+    """
+    print("\n-- Hermes stall report (read-only) --")
+    if not os.path.exists(STALL_SCRIPT):
+        print("Missing: %s" % STALL_SCRIPT)
+        if pause:
+            input("\nPress Enter to return to menu...")
+        return 1
+    try:
+        rc = subprocess.run(
+            [sys.executable, STALL_SCRIPT, "--minutes", str(minutes)]).returncode
     except OSError as exc:
         print("Error: %s" % exc)
         rc = 1
@@ -1086,6 +1111,17 @@ def main():
             raise SystemExit(0 if fix_whatsapp(restart=restart, interactive=False) else 1)
         if command in ("health", "snapshot"):
             raise SystemExit(0 if run_health_snapshot(pause=False) == 0 else 1)
+        if command in ("stalls", "stall", "locks"):
+            minutes = 180
+            if "--minutes" in args:
+                index = args.index("--minutes")
+                if index + 1 < len(args):
+                    try:
+                        minutes = int(args[index + 1])
+                    except ValueError:
+                        print("--minutes needs a whole number of minutes")
+                        raise SystemExit(2)
+            raise SystemExit(0 if run_stall_report(minutes=minutes, pause=False) == 0 else 1)
         if command in ("maintenance", "maint"):
             purge_days = 0
             if "--purge-days" in args:
@@ -1148,6 +1184,7 @@ def main():
             print("Usage: hermesm [COMMAND]")
             print("  (no arguments)           interactive menu")
             print("  health                   read-only store/log snapshot (~10s)")
+            print("  stalls [--minutes N]     why a chat hung: mutex holders, pool ceiling (180)")
             print("  maintenance [flags]      archive old sessions, optimize, snapshot")
             print("     --dry-run             show what would be archived, change nothing")
             print("     --stop-gateway        stop the gateway so optimize can VACUUM")
@@ -1164,7 +1201,7 @@ def main():
             print("Helper doc: " + WHATSAPP_HELPER_DOC)
             return
         print("Unknown command: %s" % args[0])
-        print("Usage: hermesm [health|maintenance|fix-whatsapp] [-h]")
+        print("Usage: hermesm [health|stalls|maintenance|fix-whatsapp] [-h]")
         raise SystemExit(2)
     items = [
         {

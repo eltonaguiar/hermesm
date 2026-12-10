@@ -62,6 +62,42 @@ Visible sessions over 10 k messages went from 3 to **0**. The originals keep eve
 continuation loses is the middle of the transcript — it carries the opening request plus the last
 N messages, not a semantic summary of everything; the original is one `hermesm restore` away.
 
+## Diagnosing a stalled chat (`hermesm stalls`)
+
+A chat that hangs is usually **not** the model: it is `state.db`'s single in-process writer
+mutex. Measured on this machine 2026-12-10 (99 hold events in 4 hours):
+
+| read path that held the writer mutex | events | longest hold |
+| --- | --- | --- |
+| `_store/todo:get_latest_todo_result` | 10 | 153.0 s |
+| `_store/usage:prompt_cache_generation` | 22 | 144.6 s |
+| `gateway/hosted_rooms:...owned_rooms` | 11 | 146.6 s |
+| `sqlite/_holder:StoreHolder.list_meta_prefix` | 16 | 48.9 s |
+| `housekeeping/_settled_results:compact_settled_results` | 4 | 46.9 s |
+
+Those are *reads* that return in milliseconds when run directly (`0.003 s` for a full scan
+across a 1,537-message lineage), so the duration is lock scope, not query cost. Why a read
+takes the write lock at all is in `persistence/sqlite/_holder.py`: a reader that cannot get
+one of the read pool's connections **degrades to the writer lock**. The pool is
+`_READ_POOL_MAX = 8` per `state.db` (hard-coded, no env override) with a 0.5 s wait, and the
+shipped `max_concurrent_sessions` is often larger than that — here 16 sessions against 8
+permits, with `peak_in_use=7/8` right before the stalls.
+
+The fix that worked locally: set `max_concurrent_sessions` to about half the pool (16 -> 5 on
+this machine). Afterwards: `peak_in_use=3/8`, `waits=0`, no mutex warnings. Restarting the
+gateway also checkpointed a 64 MB WAL to 0.7 MB, which removes a second source of slow reads.
+
+`hermesm stalls [--minutes N]` reports exactly this, read-only:
+
+- every `held for` event in the window, grouped by caller, with the longest hold;
+- the write paths that gave up waiting (the user-visible "hung chat");
+- configured `max_concurrent_sessions` vs the pool ceiling, with headroom/deficit;
+- observed pool peak, `state.db` and WAL size;
+- a verdict naming the cause rather than listing symptoms.
+
+Use it *before* restarting anything: the log evidence survives the restart, but a restart
+checkpoints the WAL, so the WAL observation does not.
+
 ## What this does not fix
 
 - `sessions optimize` reclaims almost nothing while there is no free-page slack (4 KB free
