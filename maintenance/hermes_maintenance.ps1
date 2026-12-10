@@ -60,11 +60,11 @@ Run @('sessions','stats') 'stats (before)' 8 | Out-Null
 
 # --- 1. archive machine noise -------------------------------------------------
 foreach ($src in @('cron','subagent')) {
-  Run (@('sessions','archive','--source',$src,'--older-than',"${MachineArchiveDays}d",'--yes') + $dry) `
+  Run (@('sessions','archive','--source',$src,'--older-than',"${MachineArchiveDays}d",'--include-open','--yes') + $dry) `
       "archive source=$src older than ${MachineArchiveDays}d" 3 | Out-Null
 }
 $kanbanDays = $MachineArchiveDays + 1
-Run (@('sessions','archive','--source','kanban','--older-than',"${kanbanDays}d",'--yes') + $dry) `
+Run (@('sessions','archive','--source','kanban','--older-than',"${kanbanDays}d",'--include-open','--yes') + $dry) `
     "archive source=kanban older than ${kanbanDays}d" 3 | Out-Null
 
 # --- 2. archive everything else past the human retention window ----------------
@@ -72,6 +72,23 @@ Run (@('sessions','archive','--older-than',"${ArchiveDays}d",'--yes') + $dry) `
     "archive remaining older than ${ArchiveDays}d" 3 | Out-Null
 
 # --- 3. optional hard delete (opt-in only) ------------------------------------
+if ($PurgeDays -gt 0) {
+  # Export first: a prune must never delete rows that are not on disk, and the
+  # exporter verifies every session's line count against the store.
+  $Exporter = Join-Path $PSScriptRoot 'export_archived_sessions.py'
+  $py = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $py -or -not (Test-Path $Exporter)) {
+    Say 'ABORT: exporter or python missing — no prune without a verified export'
+    $PurgeDays = 0
+  } else {
+    Say "== exporting archived machine sessions older than ${PurgeDays}d before prune"
+    & $py.Source $Exporter --days $PurgeDays 2>&1 | ForEach-Object { Say "   $_" }
+    if ($LASTEXITCODE -ne 0) {
+      Say 'ABORT: export verification failed — prune skipped'
+      $PurgeDays = 0
+    }
+  }
+}
 if ($PurgeDays -gt 0) {
   foreach ($src in @('cron','subagent','kanban')) {
     Run (@('sessions','prune','--source',$src,'--older-than',"${PurgeDays}d",'--include-archived','--yes') + $dry) `

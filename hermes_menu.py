@@ -6,6 +6,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -744,6 +745,208 @@ def maintenance_menu():
     input("\nPress Enter to return to menu...")
 
 
+# --- archive / history / restore -----------------------------------------------
+HISTORY_FILE = os.path.join(HERMES_HOME, "maintenance", "history.jsonl")
+EXPORT_ROOT = os.path.join(HERMES_HOME, "maintenance", "exports")
+BACKUP_ROOT = os.path.join(HERMES_HOME, "backups")
+STATE_DB = os.path.join(HERMES_HOME, "state.db")
+
+
+def record_history(action, **fields):
+    """Append one JSON line so an agent can read what happened and where the data is."""
+    try:
+        os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+        entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "action": action}
+        entry.update(fields)
+        with open(HISTORY_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        print("warning: could not write history: %s" % exc)
+
+
+def _archived_count():
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % STATE_DB.replace("\\", "/"),
+                              uri=True, timeout=10)
+        try:
+            return con.execute(
+                "SELECT count(*) FROM sessions WHERE COALESCE(archived,0) <> 0").fetchone()[0]
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def archive_sessions(days, dry_run=False, sources=None, pause=True):
+    """Archive sessions older than *days* (per source first, then the rest).
+
+    Hermes' ``sessions archive`` drops rows out of the open list without deleting
+    them; there is no unarchive command in the CLI, so ``hermesm restore`` flips the
+    flag back. Every run is recorded in maintenance/history.jsonl.
+    """
+    before = _archived_count()
+    runs = []
+    for source in (sources or []):
+        # Machine runs rarely record an end, so they stay "open" forever; include-open
+        # only ever applies to an explicit source list, never to the human sweep.
+        runs.append((["sessions", "archive", "--source", source,
+                      "--older-than", "%dd" % days, "--include-open", "--yes"], source))
+    if not sources:
+        runs.append((["sessions", "archive", "--older-than", "%dd" % days, "--yes"], None))
+    if dry_run:
+        runs = [([a for a in argv if a != "--yes"] + ["--dry-run"], src)
+                for argv, src in runs]
+    print("\n-- archive sessions older than %d day(s)%s --"
+          % (days, " (DRY RUN)" if dry_run else ""))
+    for argv, _source in runs:
+        print("\n$ hermes %s" % " ".join(argv))
+        try:
+            proc = subprocess.run(["hermes"] + argv, capture_output=True, text=True,
+                                  timeout=1800)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print("  error: %s" % exc)
+            if pause:
+                input("\nPress Enter to return to menu...")
+            return 1
+        lines = [l for l in (proc.stdout or "").strip().splitlines() if l.strip()]
+        for line in lines[-2:]:
+            print("  " + line)
+        if proc.returncode != 0:
+            print("  exit=%d" % proc.returncode)
+    after = _archived_count()
+    delta = None if (before is None or after is None) else after - before
+    record_history("archive", days=days, sources=list(sources or []), dry_run=dry_run,
+                   archived_before=before, archived_after=after, newly_archived=delta)
+    print("\narchived total: %s -> %s (newly archived: %s)"
+          % (before, after, delta))
+    if dry_run:
+        print("dry run: nothing changed")
+    if pause:
+        input("\nPress Enter to return to menu...")
+    return 0
+
+
+def _dir_stats(path):
+    total = files = 0
+    for root, _dirs, names in os.walk(path):
+        for name in names:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+                files += 1
+            except OSError:
+                continue
+    return total, files
+
+
+def history_report(pause=True):
+    """Where the archives are, what was archived when, and how to restore."""
+    print("\n" + "=" * 64)
+    print("  Archive history, backups and restore")
+    print("=" * 64)
+    print("  Hermes home : %s" % HERMES_HOME)
+    print("  Store       : %s" % STATE_DB)
+    print("  History log : %s" % HISTORY_FILE)
+    entries = []
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    entries.append(json.loads(line))
+                except ValueError:
+                    continue
+    print("\n-- archive actions (oldest first) --")
+    if not entries:
+        print("  (none recorded yet)")
+    for entry in entries[-12:]:
+        print("  %s  %-8s days=%s sources=%s newly_archived=%s%s" % (
+            entry.get("at", "?"), entry.get("action", "?"), entry.get("days", "-"),
+            ",".join(entry.get("sources") or []) or "all",
+            entry.get("newly_archived", "-"),
+            "  (dry run)" if entry.get("dry_run") else ""))
+    print("\n-- export / backup directories --")
+    found = False
+    for root in (EXPORT_ROOT, BACKUP_ROOT):
+        if not os.path.isdir(root):
+            continue
+        for name in sorted(os.listdir(root)):
+            path = os.path.join(root, name)
+            if not os.path.isdir(path):
+                continue
+            found = True
+            size, files = _dir_stats(path)
+            extra = ""
+            manifest = os.path.join(path, "manifest.json")
+            if os.path.exists(manifest):
+                try:
+                    with open(manifest, encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    extra = "  sessions=%s failures=%s" % (
+                        data.get("sessions"), data.get("failures"))
+                except ValueError:
+                    extra = "  (manifest unreadable)"
+            print("  %s  %.1f MB  %d files%s" % (path, size / 1048576.0, files, extra))
+    if not found:
+        print("  (none yet — run: hermesm maintenance, or")
+        print("   python maintenance/export_archived_sessions.py --days 2)")
+    print("\n-- how to restore --")
+    print("  Archived sessions are hidden, not deleted. The Hermes CLI has no unarchive")
+    print("  command (`sessions archive --help` offers no undo, `sessions list` has no")
+    print("  --include-archived), so restore one session by clearing the flag:")
+    print("      hermesm restore <session-id>")
+    print("  which sets sessions.archived=0 and auto_archived=0 in state.db.")
+    print("  A purged session is recoverable from its export: every message row is in")
+    print("  maintenance/exports/<stamp>/<source>/<id>.jsonl.gz, with per-session counts")
+    print("  and sha256 in manifest.json. `hermes sessions import` only accepts")
+    print("  Claude/Codex JSONL, so replay those rows into state.db (column set is in")
+    print("  export_archived_sessions.py).")
+    if pause:
+        input("\nPress Enter to return to menu...")
+    return 0
+
+
+def restore_session(session_id, pause=True):
+    """Clear archived/auto_archived for one session so it reappears in the list."""
+    print("\n-- restore %s --" % session_id)
+    try:
+        con = sqlite3.connect(STATE_DB, timeout=20)
+        con.execute("PRAGMA busy_timeout=15000")
+        row = con.execute(
+            "SELECT COALESCE(archived,0), COALESCE(auto_archived,0), COALESCE(title,'')"
+            " FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if row is None:
+            con.close()
+            print("no such session id")
+            if pause:
+                input("\nPress Enter to return to menu...")
+            return 1
+        print("  before: archived=%s auto_archived=%s title=%r" % row)
+        con.execute("UPDATE sessions SET archived = 0, auto_archived = 0 WHERE id = ?",
+                    (session_id,))
+        con.commit()
+        after = con.execute(
+            "SELECT COALESCE(archived,0) FROM sessions WHERE id = ?",
+            (session_id,)).fetchone()[0]
+        con.close()
+        print("  after : archived=%s — it should appear in `hermes sessions list`" % after)
+        record_history("restore", session_id=session_id, archived_after=after)
+    except sqlite3.Error as exc:
+        print("  error: %s (is the gateway holding the store? try again)" % exc)
+        if pause:
+            input("\nPress Enter to return to menu...")
+        return 1
+    if pause:
+        input("\nPress Enter to return to menu...")
+    return 0
+
+
+def archive_7d():
+    archive_sessions(7)
+
+
+def archive_72h():
+    archive_sessions(3)
+
+
 def main():
     args = [a for a in sys.argv[1:]]
     if args:
@@ -769,6 +972,35 @@ def main():
                 interactive=False,
             )
             raise SystemExit(0 if rc == 0 else 1)
+        if command in ("archive", "archive-7d", "archive-72h"):
+            days = 7
+            if command == "archive-72h":
+                days = 3
+            if "--days" in args:
+                index = args.index("--days")
+                try:
+                    days = int(args[index + 1])
+                except (IndexError, ValueError):
+                    print("--days needs a number of days")
+                    raise SystemExit(2)
+            sources = None
+            if "--sources" in args:
+                index = args.index("--sources")
+                try:
+                    sources = [s.strip() for s in args[index + 1].split(",") if s.strip()]
+                except IndexError:
+                    print("--sources needs a comma-separated list")
+                    raise SystemExit(2)
+            rc = archive_sessions(days, dry_run="--dry-run" in args, sources=sources,
+                                  pause=False)
+            raise SystemExit(0 if rc == 0 else 1)
+        if command in ("history", "archives"):
+            raise SystemExit(history_report(pause=False))
+        if command in ("restore", "unarchive"):
+            if len(args) < 2:
+                print("Usage: hermesm restore <session-id>")
+                raise SystemExit(2)
+            raise SystemExit(restore_session(args[1], pause=False))
         if command in ("-h", "--help", "help"):
             print("Usage: hermesm [COMMAND]")
             print("  (no arguments)           interactive menu")
@@ -777,6 +1009,12 @@ def main():
             print("     --dry-run             show what would be archived, change nothing")
             print("     --stop-gateway        stop the gateway so optimize can VACUUM")
             print("     --purge-days N        delete archived machine rows older than N days")
+            print("  archive --days N         archive sessions older than N days (7d preset)")
+            print("  archive-7d               archive sessions older than 7 days")
+            print("  archive-72h              archive sessions older than 72 hours (aggressive)")
+            print("     --dry-run             preview; --sources cron,subagent limits the sources")
+            print("  history                  archive log, backup paths, restore steps")
+            print("  restore <session-id>     clear the archived flag so a session comes back")
             print("  fix-whatsapp [--restart] repair PM npm, bridge deps, dependency stamp")
             print("Helper doc: " + WHATSAPP_HELPER_DOC)
             return
@@ -824,6 +1062,21 @@ def main():
             "label": "Hermes maintenance (archive old sessions, optimize, snapshot)",
             "cmd": "hermesm maintenance [--stop-gateway] [--dry-run] [--purge-days N]",
             "handler": maintenance_menu,
+        },
+        {
+            "label": "Archive sessions older than 7 days",
+            "cmd": "hermes sessions archive --older-than 7d --yes  (hidden, not deleted)",
+            "handler": archive_7d,
+        },
+        {
+            "label": "Archive sessions older than 72 hours (aggressive)",
+            "cmd": "hermes sessions archive --older-than 3d --yes  (hidden, not deleted)",
+            "handler": archive_72h,
+        },
+        {
+            "label": "Archive history, backup paths and restore steps",
+            "cmd": "hermesm history  (maintenance/history.jsonl + exports + restore how-to)",
+            "handler": history_report,
         },
     ]
     run_menu("Hermes Menu", items)
