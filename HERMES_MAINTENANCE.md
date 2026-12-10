@@ -36,10 +36,36 @@ database** (2,137.3 MB → 2,135.8 MB, i.e. 1.5 MB from the FTS merge). Only `--
 deletes rows, and only machine sources. Deleting > 7 d machine rows today would free
 0.6 MB — the store is dominated by *recent* (2–7 day) chatter, not old sessions.
 
+## Splitting an oversized session (`hermesm split`)
+
+Compression is the right mechanism, but it only runs **on a turn**
+(`compression.idle_compact_after_seconds`, `turn_context_compaction`), and this build rejects
+scripts from resuming a session at all:
+
+```
+$ hermes --resume <id> -z "reply with exactly: ok"
+Error: invalid_params          # reproduced on a 30-message session
+```
+
+So `hermesm split <session-id> [--tail N]` does it without resuming: it reads a head+tail digest
+(6,025 chars at the default `--tail 20`), opens a **new** session seeded with that digest, renames
+it `<title> — continued <date>`, then archives the original. Measured on the three worst sessions:
+
+| original | messages | continuation | messages |
+| --- | --- | --- | --- |
+| Bot Chat | 14,069 | `local-39dda231…` | 2 |
+| Re-dispatch failed units annualization test task | 13,435 | `local-761fa068…` | 2 |
+| Hello response | 10,196 | `local-97479e90…` | 2 |
+
+Visible sessions over 10 k messages went from 3 to **0**. The originals keep every row
+(`archived=1`) and are also exported to `backups/oversize-<date>/` before the split. What the
+continuation loses is the middle of the transcript — it carries the opening request plus the last
+N messages, not a semantic summary of everything; the original is one `hermesm restore` away.
+
 ## What this does not fix
 
-- `sessions optimize` reclaims almost nothing while there is no free-page slack (212 KB
-  free in a 2.1 GB store). Optimize pays off after a prune, not before.
+- `sessions optimize` reclaims almost nothing while there is no free-page slack (4 KB free
+  in a 2.1 GB store). Optimize pays off after a prune, not before.
 - Resume latency is driven by *individual* huge human sessions (14,069 / 13,435 / 10,196
   messages). Archive does not shrink those rows. The structural fix is vendor-side
   (see `UPSTREAM_ISSUES.md`); locally the mitigation is fixing the compression window

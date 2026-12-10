@@ -11,6 +11,17 @@ set, permanent archive, search index — and every open conversation pays for al
 stretching turns to 484–523 s. The user-visible result is "Hermes is hung" and the only
 recovery is deleting history.
 
+## Filed 2026-12-10 (duplicate-checked first)
+
+| Action | Where | Why that shape |
+| --- | --- | --- |
+| Grouped lifecycle issue | https://github.com/NousResearch/hermes-agent/issues/167717 | Covers archive-has-no-undo, `--resume` + `-z` → `invalid_params`, stale `message_count`, `optimize` never getting the store, streaming export — none of which were filed |
+| Measured comment | https://github.com/NousResearch/hermes-agent/issues/162016#issuecomment-7601757214 | The 56.8 s writer-mutex hold belongs to the existing read-starves-writes report; filing it again would be a duplicate |
+
+Deliberately **not** filed again, to avoid spamming the tracker: writer-mutex contention (#162016),
+compression-trigger semantics (#58745, #149138, #166412), doctor scratch on NTFS junctions (#156487).
+Those issues get evidence added to them instead of a new report each.
+
 ## Priority table
 
 | # | Finding | Impact | Effort | Owner |
@@ -142,6 +153,40 @@ built in memory and capped per session.
 The suggested workaround is `sessions.max_export_messages: 0`, i.e. remove the OOM guard.
 This blocks "back up before prune" exactly where it matters (I dumped 472 MB with a custom
 script instead). **Ask:** stream JSONL to disk.
+
+## 9. `sessions archive` has no undo (vendor fix, P1)
+
+No `--undo`, no `unarchive` subcommand, and `sessions list` has no `--include-archived`, so hiding
+a session from the CLI is a one-way trip. The flags are plain columns, so recovery means a manual
+`UPDATE sessions SET archived=0` against a live store — shipped locally as `hermesm restore`.
+
+**Ask:** `sessions unarchive <id…>` and `list --include-archived` (prune already accepts it).
+
+## 10. `--resume` plus a one-shot prompt is rejected (vendor fix, P1)
+
+```
+$ hermes --resume <id> -z "reply with exactly: ok"
+Error: invalid_params
+```
+
+Reproduced on a **30-message** session, so it is not size or transcript related, and nothing about
+it reaches `logs/errors.log` — the CLI prints it alone. This removes the only scriptable way to run
+a turn in an existing session, and idle compaction only fires **on a turn**, so a huge untouched
+session can never be compacted except by opening the desktop UI.
+
+**Ask:** support it, or document that `--resume` needs the TUI and print an actionable error.
+
+## 11. `sessions.message_count` is stale by two orders of magnitude (vendor fix, P1)
+
+| session | `message_count` column | real rows |
+| --- | --- | --- |
+| Bot Chat | 56 | 14,069 |
+| Re-dispatch failed units | 546 | 13,435 |
+| Hello response | 177 | 10,196 |
+
+Every `--min-messages` / `--max-messages` filter and per-session report is therefore wrong on
+exactly the sessions that cause the stalls. **Ask:** maintain it on append (or compute it), and add
+`sessions repair --counts` for existing stores.
 
 ## Small papercuts (include, don't file separately)
 

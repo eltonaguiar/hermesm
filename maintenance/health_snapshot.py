@@ -104,7 +104,8 @@ def store_stats():
             {"id": r[0], "messages": r[1], "title": (r[2] or "")[:60]}
             for r in con.execute(
                 "SELECT s.id, count(m.id) c, s.title FROM sessions s JOIN messages m "
-                "ON m.session_id = s.id GROUP BY s.id ORDER BY c DESC LIMIT 10")
+                "ON m.session_id = s.id WHERE COALESCE(s.archived,0) = 0 "
+                "GROUP BY s.id ORDER BY c DESC LIMIT 10")
         ]
         out["oversized_sessions"] = sum(1 for t in out["top_sessions"] if t["messages"] >= BIG_SESSION)
         out["avg_bytes_per_message"] = round(

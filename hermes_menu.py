@@ -939,6 +939,120 @@ def restore_session(session_id, pause=True):
     return 0
 
 
+def _session_row(session_id):
+    con = sqlite3.connect("file:%s?mode=ro" % STATE_DB.replace("\\", "/"),
+                          uri=True, timeout=10)
+    try:
+        con.row_factory = sqlite3.Row
+        return con.execute(
+            "SELECT id, title, started_at, source FROM sessions WHERE id = ?",
+            (session_id,)).fetchone()
+    finally:
+        con.close()
+
+
+def build_digest(session_id, tail=20, max_chars=6000):
+    """Head + tail digest of a session, sized to fit comfortably in a new session."""
+    row = _session_row(session_id)
+    if row is None:
+        return None, None
+    con = sqlite3.connect("file:%s?mode=ro" % STATE_DB.replace("\\", "/"),
+                          uri=True, timeout=15)
+    try:
+        con.row_factory = sqlite3.Row
+        first = con.execute(
+            "SELECT content FROM messages WHERE session_id = ? AND role = 'user'"
+            " ORDER BY rowid LIMIT 1", (session_id,)).fetchone()
+        total = con.execute(
+            "SELECT count(*) FROM messages WHERE session_id = ?", (session_id,)).fetchone()[0]
+        rows = con.execute(
+            "SELECT role, content FROM messages WHERE session_id = ?"
+            " AND role IN ('user','assistant') AND COALESCE(content,'') <> ''"
+            " ORDER BY rowid DESC LIMIT ?", (session_id, tail * 2)).fetchall()
+    finally:
+        con.close()
+    started = time.strftime("%Y-%m-%d", time.localtime(row["started_at"] or 0))
+    parts = [
+        "[Continued conversation: %r, started %s, %d messages in the original.]"
+        % (row["title"] or session_id, started, total),
+        "",
+        "Opening request:",
+        (first["content"] if first else "(none)").strip()[:800],
+        "",
+        "Most recent exchange (oldest first):",
+    ]
+    for item in reversed(rows):
+        who = "User" if item["role"] == "user" else "Assistant"
+        parts.append("%s: %s" % (who, " ".join((item["content"] or "").split())[:400]))
+    digest = "\n".join(parts)
+    if len(digest) > max_chars:
+        digest = digest[:max_chars] + "\n[...truncated digest...]"
+    return digest, row
+
+
+def split_session(session_id, tail=20, pause=True):
+    """Seed a fresh, small session with a digest, then archive the oversized one.
+
+    Hermes can only summarise a session while a turn runs in it, and `--resume` is
+    rejected by this build's gateway (invalid_params), so the continuation is created
+    by opening a new session whose first message carries the digest. The original is
+    archived (hidden, not deleted) and can be brought back with `hermesm restore`.
+    """
+    print("\n-- split %s --" % session_id)
+    digest, row = build_digest(session_id, tail=tail)
+    if digest is None:
+        print("  no such session")
+        if pause:
+            input("\nPress Enter to return to menu...")
+        return 1
+    print("  digest: %d chars from %r" % (len(digest), row["title"]))
+    prompt = digest + ("\n\nAcknowledge this handoff in one short line and wait for my "
+                       "next instruction. Do not call any tools.")
+    print("  creating continuation session ...")
+    try:
+        proc = subprocess.run(["hermes", "-z", prompt], capture_output=True, text=True,
+                              timeout=900)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("  error: %s" % exc)
+        if pause:
+            input("\nPress Enter to return to menu...")
+        return 1
+    reply = " ".join((proc.stdout or "").split())[:160]
+    print("  reply: %s" % (reply or "(none)"))
+    if proc.returncode != 0:
+        print("  hermes exited %d — nothing archived" % proc.returncode)
+        if pause:
+            input("\nPress Enter to return to menu...")
+        return 1
+    con = sqlite3.connect("file:%s?mode=ro" % STATE_DB.replace("\\", "/"),
+                          uri=True, timeout=10)
+    try:
+        new_id = con.execute(
+            "SELECT id FROM sessions WHERE id <> ? ORDER BY started_at DESC LIMIT 1",
+            (session_id,)).fetchone()[0]
+    finally:
+        con.close()
+    title = "%s — continued %s" % (row["title"] or session_id[:12],
+                                     time.strftime("%Y-%m-%d"))
+    subprocess.run(["hermes", "sessions", "rename", new_id, title],
+                   capture_output=True, text=True, timeout=120)
+    print("  continuation: %s (%r)" % (new_id, title))
+    try:
+        con = sqlite3.connect(STATE_DB, timeout=20)
+        con.execute("PRAGMA busy_timeout=15000")
+        con.execute("UPDATE sessions SET archived = 1 WHERE id = ?", (session_id,))
+        con.commit()
+        con.close()
+        print("  original archived (hidden, not deleted): %s" % session_id)
+    except sqlite3.Error as exc:
+        print("  warning: could not archive the original: %s" % exc)
+    record_history("split", original=session_id, continuation=new_id, tail=tail,
+                   digest_chars=len(digest), original_title=row["title"])
+    if pause:
+        input("\nPress Enter to return to menu...")
+    return 0
+
+
 def archive_7d():
     archive_sessions(7)
 
@@ -994,6 +1108,19 @@ def main():
             rc = archive_sessions(days, dry_run="--dry-run" in args, sources=sources,
                                   pause=False)
             raise SystemExit(0 if rc == 0 else 1)
+        if command in ("split", "continue"):
+            if len(args) < 2:
+                print("Usage: hermesm split <session-id> [--tail N]")
+                raise SystemExit(2)
+            tail = 20
+            if "--tail" in args:
+                index = args.index("--tail")
+                try:
+                    tail = int(args[index + 1])
+                except (IndexError, ValueError):
+                    print("--tail needs a number")
+                    raise SystemExit(2)
+            raise SystemExit(split_session(args[1], tail=tail, pause=False))
         if command in ("history", "archives"):
             raise SystemExit(history_report(pause=False))
         if command in ("restore", "unarchive"):
@@ -1015,6 +1142,8 @@ def main():
             print("     --dry-run             preview; --sources cron,subagent limits the sources")
             print("  history                  archive log, backup paths, restore steps")
             print("  restore <session-id>     clear the archived flag so a session comes back")
+            print("  split <session-id>       seed a small continuation from a huge session")
+            print("     --tail N              messages of recent context to carry over (20)")
             print("  fix-whatsapp [--restart] repair PM npm, bridge deps, dependency stamp")
             print("Helper doc: " + WHATSAPP_HELPER_DOC)
             return
