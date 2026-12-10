@@ -1,0 +1,165 @@
+# Hermes Agent — grouped upstream issue (to file with Nous Research)
+
+One issue, not seven. Each item is marked **vendor fix** (only upstream can fix it) or
+**local workaround** (shipped in this repo, would be unnecessary if upstream fixed it).
+All numbers measured on one Windows 11 host, 2026-12-10, Hermes home `%LOCALAPPDATA%\hermes`,
+SQLite 3.53.1.
+
+**Summary for the ticket body:** the session store does three jobs at once — live working
+set, permanent archive, search index — and every open conversation pays for all three. One
+41 k-message session made a resume *read* take 2.5 s and hold the writer mutex for 56.8 s,
+stretching turns to 484–523 s. The user-visible result is "Hermes is hung" and the only
+recovery is deleting history.
+
+## Priority table
+
+| # | Finding | Impact | Effort | Owner |
+| --- | --- | --- | --- | --- |
+| 1 | A read holds the state.db writer mutex | High — the actual "unresponsive" symptom | Low (no migration) | **vendor** |
+| 2 | `model.context_length` over-declared ⇒ compression never fires | High — root cause of 41 k-message sessions | Low (startup check) | **vendor** |
+| 3 | `doctor` unbounded `cache/scratch` walk, no progress | High — 4.5 of a 5 m14s run; looks hung | Low | **vendor** |
+| 4 | Every cron tick is its own session | Medium — 86 % of sessions, 59 % of messages are machine noise | Medium | **vendor** |
+| 5 | `delete` → `discard` dead end; stale lease has no escape | Medium-high — needs gateway kill to recover | Low | **vendor** |
+| 6 | Archive ≠ reclaim, and `optimize` needs a window it can't get | Medium — no supported way to shrink the store | Medium | **vendor** |
+| 7 | 45 % of the DB is duplicated/derived bytes | Medium — disk, I/O, optimize time | High (migration) | **vendor** |
+| 8 | `sessions export` refuses >20 k-message sessions | Medium — blocks backup-before-prune | Low (stream to disk) | **vendor** |
+
+---
+
+## 1. A read holds the state.db writer mutex (vendor fix, P0)
+
+```
+writer mutex unavailable ... held by thread 'asyncio_15' in
+  .../conversation/_store/todo.py:get_latest_todo_result (held for 56.8s)
+Session DB append_message failed: database is locked
+  (in-process state.db writer mutex exceeded write patience)
+response ready ... time=484.4s api_calls=12
+```
+
+`get_latest_todo_result` measured **2,529 ms** idle on a 41,265-message session (155 ms in
+the removed-copies scan). It is a read path, yet it serialises behind the writer mutex, so
+one resume starves every other session's writes.
+
+**Ask:** reads never take the writer mutex; keep a materialised session-head row (last
+message, todo, counts, tokens) updated at append time. No schema migration needed.
+
+## 2. Over-declared `model.context_length` silently disables compression (vendor fix, P0)
+
+Shipped config had `model.context_length: 1048576` with `compression.threshold: 0.65` ⇒
+compression-with-summary fires at ~681 k tokens. deepseek-chat's real window is far smaller,
+so on this host compression never fired and one session reached 41,265 messages.
+
+**Ask:** validate the declared length against provider metadata at startup and warn when it
+is >4× the adapter's advertised window. Local workaround applied here:
+`hermes config set model.context_length 163840` (trigger moves to ~106 k tokens).
+
+## 3. `doctor` blocks for minutes with no output (vendor fix, P1)
+
+`scratch_dir_usage_bytes()` (`hermes_constants.py:1191`) is an unbounded `os.walk` over
+`cache/scratch`: **214,248 dirs / 3,238,747 files / 105.3 GB** = **4.5 of the doctor's
+5 m14s**. No time cap, no entry cap, no progress line, no caching. The last line printed is
+`memories/ exists`, so it looks hung one section early.
+
+**Ask:** print `measuring cache/scratch, 3.2M files — may take minutes` *before* the walk;
+cap at ~60 s / 500 k entries and report `≥ N GB (scan capped)`; cache the figure in
+`state_meta`; add `--quick`. Local workaround: `hermesm health` (10 s, bounded, reports
+`capped` honestly).
+
+## 4. Every cron tick is its own session (vendor fix, P1)
+
+| source | sessions | messages |
+| --- | --- | --- |
+| cron (every 10–15 min) | 3,109 | 145,755 |
+| subagent children | 1,504 | 43,773 |
+| kanban | 631 | 56,222 |
+| human | 56 | 4,963 |
+
+A `hermes-coms-hub-10m` job creates a new persisted, listed, resumable session on every
+tick. 86 % of sessions and 59 % of messages are machine-generated, and they are what fills
+the open list and the store. Only **29 sessions were older than 7 days**, so age-based
+retention can't help.
+
+**Ask:** coalesce per-job runs into one session per job (or mark machine runs ephemeral so
+they are not listed/resumable by default). Local workaround: tiered archive by source
+(cron/subagent > 2 d) — 5,337 → 1,205 visible sessions.
+
+## 5. `delete` → `discard` dead end, and no way to break a stale lease (vendor fix, P1)
+
+```
+delete:  Cannot delete session 'X': a turn was lost across a gateway restart.
+         Acknowledge it first with: hermes sessions discard X
+discard: Nothing to discard: session X has no unknown admission.
+delete:  Cannot delete session 'X': it has a queued or running turn.
+```
+
+Two definitions of "lost turn" in adjacent commands. Separately, a lease whose holder PID is
+already dead but whose `expires_at` is in the future survives `_write_guards_reject`, and
+`sessions delete` has no `--force` / `--break-stale-lease`. Recovery required stopping the
+gateway *and* pausing `\Hermes_Gateway_Guard`, which respawned it within ~30 s and re-claimed
+the session.
+
+## 6. Archive is not reclaim, and `optimize` can never get the store (vendor fix, P2)
+
+- `sessions archive` is a soft-hide: 4,140 sessions archived changed the store by
+  **1.5 MB** (2,137.3 → 2,135.8 MB). Users expect archiving to free space.
+- `sessions optimize` needs every writer stopped. `\Hermes_Gateway_Guard` restarts the
+  gateway within seconds and re-claims `state.db`, so the documented sequence
+  (`gateway stop` → `optimize`) fails unless you first disable the guard task — and
+  `gateway stop` itself refuses without `--yes` while cron sessions are live.
+- Pruning archived machine rows > 7 d would free **0.6 MB**, because the store is dominated
+  by *recent* (2–7 day) chatter. There is no supported "shrink to N GB" operation.
+
+**Ask:** an offline `optimize` that acquires an exclusive lease and fences the guard, plus a
+message that distinguishes hide from delete (`archived 4,140 sessions; database unchanged —
+run prune to reclaim`).
+
+## 7. 45 % of the store is duplicated or derived (vendor fix, P2)
+
+Over 317,736 messages, 2,132 MB total:
+
+| column | bytes |
+| --- | --- |
+| `content` | 520.3 MB |
+| `tool_calls` | 168.2 MB |
+| `reasoning` + `reasoning_content` (identical text) | 114.6 + 114.4 MB |
+| `reasoning_details`, `tool_call_uids`, `api_content`, `display_metadata` | 36.0 MB |
+| FTS5 `messages_fts_data` | 210.2 MB |
+| trigram FTS `messages_fts_trigram_data` | 89.2 MB |
+
+Tool results are 159,348 rows / 408 MB (avg 2.7 KB) — half of all rows. `reasoning` and
+`reasoning_content` are the same payload twice; `api_content` re-encodes `content`.
+
+**Ask:** one canonical text column + wire-shape view; content-addressed blob store for tool
+payloads with a ~300-char preview; trigram FTS opt-in and `ATTACH`ed.
+
+## 8. `sessions export` refuses the sessions worth saving (vendor fix, P2)
+
+```
+Session 'X' has more than 20,000 exportable messages; the JSONL backup is
+built in memory and capped per session.
+```
+
+The suggested workaround is `sessions.max_export_messages: 0`, i.e. remove the OOM guard.
+This blocks "back up before prune" exactly where it matters (I dumped 472 MB with a custom
+script instead). **Ask:** stream JSONL to disk.
+
+## Small papercuts (include, don't file separately)
+
+- `doctor_state.py:100` advises "enable sessions.auto_prune" purely on DB size without
+  reading the flag — it fired while `auto_prune: true`.
+- Deleting an active session leaves dangling routing rows (`receipt refused`,
+  `loop for session … not fired`).
+- `sessions repair-routing` rejects `--yes` and prints top-level `hermes` usage — and it is
+  the command doctor points at.
+- On Windows/MSYS a `find /` is a whole-disk scan with no timeout; two orphans burned
+  23,922 s + 16,998 s CPU and froze the host. Root-scan `approvals.deny` defaults (shipped
+  locally, 8 globs) plus a tool-level command watchdog would prevent the class.
+- `hermes doctor` prints the same `state.db` figures under two sections.
+
+## Not a bug — please don't "fix" it by deleting
+
+`PRAGMA integrity_check`, deleting `-wal`/`-shm`, or renaming `state.db` are wrong for this
+build: doctor runs no integrity check on that path, removing WAL sidecars under a live
+gateway is the second-writer corruption path, and renaming discards every conversation. A
+one-line doctor note that `/` is not POSIX root under MSYS would prevent more damage than
+all three.

@@ -681,6 +681,69 @@ def restart_desktop_app():
     input("\nPress Enter to return to menu...")
 
 
+# --- maintenance / diagnostics -------------------------------------------------
+MAINTENANCE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance")
+SNAPSHOT_SCRIPT = os.path.join(MAINTENANCE_DIR, "health_snapshot.py")
+MAINTENANCE_SCRIPT = os.path.join(MAINTENANCE_DIR, "hermes_maintenance.ps1")
+
+
+def run_health_snapshot(pause=True):
+    """Read-only store/log snapshot: the number-first replacement for hand probing."""
+    print("\n-- Hermes health snapshot (read-only, ~10s) --")
+    if not os.path.exists(SNAPSHOT_SCRIPT):
+        print("Missing: %s" % SNAPSHOT_SCRIPT)
+        if pause:
+            input("\nPress Enter to return to menu...")
+        return 1
+    try:
+        rc = subprocess.run(
+            [sys.executable, SNAPSHOT_SCRIPT, "--scratch-seconds", "10"]).returncode
+    except OSError as exc:
+        print("Error: %s" % exc)
+        rc = 1
+    if pause:
+        input("\nPress Enter to return to menu...")
+    return rc
+
+
+def run_maintenance(stop_gateway=False, purge_days=0, dry_run=False, interactive=True):
+    """Archive old machine sessions, optionally prune, optimize, then snapshot.
+
+    Nothing is deleted unless *purge_days* > 0, and even then only archived
+    cron/subagent/kanban rows.
+    """
+    if interactive:
+        print("\n-- Hermes maintenance --")
+        print("Archives: cron/subagent > 2d, kanban > 3d, everything else > 7d.")
+        print("Archive is reversible: rows stay in state.db, sessions leave the open list.")
+        answer = input("Stop the gateway so optimize can run (VACUUM)? [y/N]: ").strip().lower()
+        stop_gateway = answer in ("y", "yes")
+    if not os.path.exists(MAINTENANCE_SCRIPT):
+        print("Missing: %s" % MAINTENANCE_SCRIPT)
+        return 1
+    argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", MAINTENANCE_SCRIPT]
+    if stop_gateway:
+        argv.append("-StopGateway")
+    if purge_days:
+        argv += ["-PurgeDays", str(int(purge_days))]
+    if dry_run:
+        argv.append("-DryRun")
+    print("\nRunning: %s" % " ".join(argv))
+    try:
+        rc = subprocess.run(argv).returncode
+    except OSError as exc:
+        print("Error: %s" % exc)
+        return 1
+    print("\nLog: %s" % os.path.join(HERMES_HOME, "maintenance", "maintenance.log"))
+    return rc
+
+
+def maintenance_menu():
+    run_maintenance(interactive=True)
+    input("\nPress Enter to return to menu...")
+
+
 def main():
     args = [a for a in sys.argv[1:]]
     if args:
@@ -688,15 +751,37 @@ def main():
         if command in ("fix-whatsapp", "fixwhatsapp", "whatsapp-fix"):
             restart = any(a in ("-r", "--restart") for a in args[1:])
             raise SystemExit(0 if fix_whatsapp(restart=restart, interactive=False) else 1)
+        if command in ("health", "snapshot"):
+            raise SystemExit(0 if run_health_snapshot(pause=False) == 0 else 1)
+        if command in ("maintenance", "maint"):
+            purge_days = 0
+            if "--purge-days" in args:
+                index = args.index("--purge-days")
+                try:
+                    purge_days = int(args[index + 1])
+                except (IndexError, ValueError):
+                    print("--purge-days needs a number of days")
+                    raise SystemExit(2)
+            rc = run_maintenance(
+                stop_gateway="--stop-gateway" in args,
+                purge_days=purge_days,
+                dry_run="--dry-run" in args,
+                interactive=False,
+            )
+            raise SystemExit(0 if rc == 0 else 1)
         if command in ("-h", "--help", "help"):
-            print("Usage: hermesm [fix-whatsapp [--restart]]")
-            print("  (no arguments)         interactive menu")
-            print("  fix-whatsapp           repair PM npm, bridge deps, dependency stamp")
-            print("  fix-whatsapp --restart repair, restart the gateway, verify /health")
+            print("Usage: hermesm [COMMAND]")
+            print("  (no arguments)           interactive menu")
+            print("  health                   read-only store/log snapshot (~10s)")
+            print("  maintenance [flags]      archive old sessions, optimize, snapshot")
+            print("     --dry-run             show what would be archived, change nothing")
+            print("     --stop-gateway        stop the gateway so optimize can VACUUM")
+            print("     --purge-days N        delete archived machine rows older than N days")
+            print("  fix-whatsapp [--restart] repair PM npm, bridge deps, dependency stamp")
             print("Helper doc: " + WHATSAPP_HELPER_DOC)
             return
         print("Unknown command: %s" % args[0])
-        print("Usage: hermesm [fix-whatsapp [--restart]]")
+        print("Usage: hermesm [health|maintenance|fix-whatsapp] [-h]")
         raise SystemExit(2)
     items = [
         {
@@ -729,6 +814,16 @@ def main():
             "label": "Fix WhatsApp bridge (npm install errors)",
             "cmd": "hermesm fix-whatsapp  (PM npm repair, bridge npm install, stamp, optional gateway restart)",
             "handler": fix_whatsapp_menu,
+        },
+        {
+            "label": "Hermes health snapshot (read-only, ~10s)",
+            "cmd": "hermesm health  (store size, huge sessions, mutex warnings, scratch size)",
+            "handler": run_health_snapshot,
+        },
+        {
+            "label": "Hermes maintenance (archive old sessions, optimize, snapshot)",
+            "cmd": "hermesm maintenance [--stop-gateway] [--dry-run] [--purge-days N]",
+            "handler": maintenance_menu,
         },
     ]
     run_menu("Hermes Menu", items)

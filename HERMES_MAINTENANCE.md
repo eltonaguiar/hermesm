@@ -1,0 +1,67 @@
+# Hermes maintenance & diagnostics
+
+Two scripts, no dependencies, no secrets, nothing destructive by default.
+
+| File | What it does | Runtime |
+| --- | --- | --- |
+| `maintenance/health_snapshot.py` | Read-only snapshot: store size, WAL, session/message counts, largest sessions, today's mutex/lock/timeout warnings, bounded `cache/scratch` size. Writes `.json` + `.md`. | ~10 s |
+| `maintenance/hermes_maintenance.ps1` | Archives machine sessions by tier, optionally prunes, runs `sessions optimize` (pausing the gateway guard first), then takes a snapshot. | 1–5 min |
+
+```
+hermesm health                       # fast read-only snapshot
+hermesm maintenance --dry-run        # show what would be archived
+hermesm maintenance                  # archive only (nothing deleted)
+hermesm maintenance --stop-gateway   # also optimize (brief gateway restart)
+hermesm maintenance --purge-days 60 --stop-gateway   # delete archived machine rows >60d
+```
+
+Scheduled task `Hermes_Maintenance` runs the script weekly (Sun 04:00) with `-StopGateway`.
+
+## Why tiers by source (measured, 2026-12-10)
+
+| source | sessions | messages | older than 7 d |
+| --- | --- | --- | --- |
+| cron | 3,109 | 145,755 | 11 |
+| subagent | 1,504 | 43,773 | 0 |
+| kanban | 631 | 56,222 | 0 |
+| human (local/gui/cli/api/whatsapp/a2a) | 56 | 4,963 | 18 |
+
+86 % of sessions and 59 % of messages were machine sessions; only **29 sessions were older
+than 7 days**. A flat ">7 d" rule archives almost nothing, so the tiers are:
+cron/subagent > 2 d, kanban > 3 d, everything else > 7 d. Result on this host:
+**5,337 → 1,205 visible sessions (4,140 archived)** in ~90 s.
+
+Archiving is a soft-hide: rows stay in `state.db`, so **archive does not shrink the
+database** (2,137.3 MB → 2,135.8 MB, i.e. 1.5 MB from the FTS merge). Only `--purge-days`
+deletes rows, and only machine sources. Deleting > 7 d machine rows today would free
+0.6 MB — the store is dominated by *recent* (2–7 day) chatter, not old sessions.
+
+## What this does not fix
+
+- `sessions optimize` reclaims almost nothing while there is no free-page slack (212 KB
+  free in a 2.1 GB store). Optimize pays off after a prune, not before.
+- Resume latency is driven by *individual* huge human sessions (14,069 / 13,435 / 10,196
+  messages). Archive does not shrink those rows. The structural fix is vendor-side
+  (see `UPSTREAM_ISSUES.md`); locally the mitigation is fixing the compression window
+  so sessions stop growing that large:
+
+  ```
+  hermes config get model.context_length     # was 1048576, now 163840
+  hermes config set model.context_length 163840
+  ```
+
+  With `compression.threshold: 0.65` that moves the summarise trigger from ~681 k tokens
+  (never reached) to ~106 k tokens. Requires a gateway restart.
+- `cache/scratch` was 68.5 GB / 2 M files when sampled with a 10 s cap (105.3 GB with a
+  full walk). It is outside every pruner and is the reason `hermes doctor` takes 5 minutes.
+
+## Notes / gotchas learned the hard way
+
+- `hermes gateway stop` refuses while cron sessions are live; use `--yes`.
+- `\Hermes_Gateway_Guard` respawns the gateway within seconds and re-claims `state.db`, so
+  `sessions optimize` can never win the race unless the guard task is paused first (the
+  script does this and re-enables it in a `finally`).
+- `hermes sessions export` refuses sessions over 20,000 messages, which are exactly the
+  ones worth backing up before a prune. Export them per-session, or don't prune.
+- Session timestamps are epoch floats (`started_at`), not ISO strings — comparing them to
+  `date('now','-7 day')` silently matches everything.

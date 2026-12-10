@@ -4,7 +4,7 @@ Backup of the **Hermes CLI menu** (`hermesm`) — a Windows-oriented Python menu
 launches and repairs the Hermes Agent stack: dashboard, gateway, desktop app, and
 the WhatsApp bridge's Node dependencies.
 
-Private backup repo. Last synced from `C:/Users/zerou` on 2026-11-29.
+Private backup repo. Last synced from `C:/Users/zerou` on 2026-12-10.
 
 ## Files
 
@@ -16,11 +16,20 @@ Private backup repo. Last synced from `C:/Users/zerou` on 2026-11-29.
 | `bin/hermesm`, `bin/hermes_menu`, `bin/hermesmenu` | Git-Bash wrappers so the bare command name works from `PATH`. |
 | `bin/hermesm.bat`, `bin/hermes_menu.bat`, `bin/hermesmenu.bat` | Same wrappers for `cmd.exe`. |
 | `WHATSAPP_FIX_HELPER.md` | Step-by-step reference printed by `hermesm fix-whatsapp`. |
+| `maintenance/health_snapshot.py` | Read-only health snapshot (~10 s): store size, huge sessions, mutex/lock warnings, bounded scratch size. |
+| `maintenance/hermes_maintenance.ps1` | Tiered archive (cron/subagent > 2 d, kanban > 3 d, rest > 7 d), optional prune, `sessions optimize` with the gateway guard paused, then a snapshot. |
+| `HERMES_MAINTENANCE.md` | What the maintenance scripts do, the measurements behind the tiers, and gotchas. |
+| `UPSTREAM_ISSUES.md` | Grouped, prioritized issue to file with Nous Research (vendor-fix vs local-workaround split). |
 
 ## Usage
 
 ```
 hermesm                          # interactive menu
+hermesm health                   # read-only store/log snapshot (~10s)
+hermesm maintenance --dry-run    # show what would be archived
+hermesm maintenance              # archive old machine sessions (nothing deleted)
+hermesm maintenance --stop-gateway          # also run sessions optimize
+hermesm maintenance --purge-days 60 --stop-gateway  # delete archived machine rows >60d
 hermesm fix-whatsapp             # repair PM npm + bridge deps + dependency stamp
 hermesm fix-whatsapp --restart   # repair, restart the gateway, verify the bridge port
 hermesm --help
@@ -42,6 +51,15 @@ hermesm --help
 - **Fix WhatsApp bridge** — heals PM's npm selection, runs `npm install` in the
   bridge tree, rewrites the `node_modules/.hermes-pkg-hash` stamp, verifies every
   declared dependency imports, and can restart the gateway.
+- **Hermes health snapshot** — one read-only command instead of hand-written probes:
+  `state.db` size/WAL/free pages, sessions and messages, the largest sessions (resume
+  latency scales with them), today's writer-mutex/lock/timeout warnings from the logs, and a
+  time-capped `cache/scratch` size. ~10 s.
+- **Hermes maintenance** — archives machine noise by tier (cron/subagent > 2 d, kanban
+  > 3 d, everything else > 7 d; 5,337 → 1,205 visible sessions on the original host), then
+  optionally prunes archived machine rows, pauses `\Hermes_Gateway_Guard`, stops the
+  gateway, runs `sessions optimize`, and restarts both in a `finally` block. Non-destructive
+  unless `--purge-days` is passed. See `HERMES_MAINTENANCE.md`.
 
 ## Key paths and ports
 
