@@ -1038,13 +1038,23 @@ def split_session(session_id, tail=20, pause=True):
         con.close()
     title = "%s — continued %s" % (row["title"] or session_id[:12],
                                      time.strftime("%Y-%m-%d"))
-    subprocess.run(["hermes", "sessions", "rename", new_id, title],
-                   capture_output=True, text=True, timeout=120)
+    # `sessions rename` silently no-ops for a session created by a one-shot run, so the
+    # title is written directly below with the rest of the continuation's metadata.
     print("  continuation: %s (%r)" % (new_id, title))
     try:
         con = sqlite3.connect(STATE_DB, timeout=20)
         con.execute("PRAGMA busy_timeout=15000")
         con.execute("UPDATE sessions SET archived = 1 WHERE id = ?", (session_id,))
+        # A one-shot `hermes -z` run leaves last_activity_at empty, which sorts the
+        # continuation to the bottom of the list instead of next to the chats it
+        # continues. Stamp it so it shows up at the top where it is expected.
+        con.execute("UPDATE sessions SET last_activity_at = strftime('%s','now') WHERE id = ?",
+                    (new_id,))
+        # `hermes -z` records the run as source='oneshot', which `sessions list` (and the
+        # desktop list) filter out by default — the continuation would be invisible. Make
+        # it a normal local chat, which is what it is.
+        con.execute("UPDATE sessions SET source = 'local', created_source = 'local',"
+                    " title = ?, title_source = 'manual' WHERE id = ?", (title, new_id))
         con.commit()
         con.close()
         print("  original archived (hidden, not deleted): %s" % session_id)
