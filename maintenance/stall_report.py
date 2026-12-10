@@ -115,6 +115,32 @@ def store_sizes():
     return mb(STATE_DB), mb(STATE_DB + "-wal")
 
 
+BLOCKED_SQL = (
+    "SELECT admission_id, target_session_id, status, outcome, intent "
+    "FROM session_admissions "
+    "WHERE outcome LIKE '%unknown%' OR status LIKE '%unknown%'")
+
+
+def blocked_admissions():
+    """Turns fenced as 'unknown' — the session cannot run another turn until discarded.
+
+    doctor reports these as "has an input whose outcome was lost (unknown_execution)",
+    which reads like a warning but is a hard block: new input on that session just sits
+    there, so the chat looks hung. ``hermes sessions discard <id>`` clears it and does
+    not replay the lost input.
+    """
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % STATE_DB.replace("\\", "/"),
+                              uri=True, timeout=10)
+        try:
+            return [dict(zip(("admission_id", "session_id", "status", "outcome", "intent"), row))
+                    for row in con.execute(BLOCKED_SQL).fetchall()]
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError):
+        return None
+
+
 def collect(minutes=180):
     """Parse the logs of the last *minutes* and summarise the contention."""
     cutoff = time.time() - minutes * 60
@@ -171,6 +197,7 @@ def build_report(minutes=180):
     db_mb, wal_mb = store_sizes()
     data = collect(minutes)
     holds, unavailable, pool = data["holds"], data["unavailable"], data["pool"]
+    blocked = blocked_admissions()
 
     out = []
     out.append("# Hermes stall report -- %s (last %d min)"
@@ -204,6 +231,25 @@ def build_report(minutes=180):
             out.append("  - `%s` x%d" % (key, n))
     else:
         out.append("- writes that gave up waiting: none")
+
+    out.append("")
+    out.append("## Blocked turns (a chat that cannot run at all)")
+    if blocked is None:
+        out.append("- `session_admissions` could not be read; check manually with `hermes doctor`")
+    elif blocked:
+        out.append("- **%d blocked admission(s)** fenced `unknown`: input on that session is not "
+                   "processed, so the chat looks hung rather than slow" % len(blocked))
+        seen = set()
+        for b in blocked[:6]:
+            if b["session_id"] in seen:
+                continue
+            seen.add(b["session_id"])
+            out.append("  - `%s` admission %s (intent=%s)"
+                       % (b["session_id"], b["admission_id"], b["intent"]))
+            out.append("    clear with: `hermes sessions discard %s --yes`" % b["session_id"])
+        out.append("  - the lost input is not replayed by discard; quarantine it first if it matters")
+    else:
+        out.append("- none: every admission has a known outcome")
 
     out.append("")
     out.append("## Read pool vs configured concurrency")
@@ -241,6 +287,9 @@ def build_report(minutes=180):
     out.append("")
     out.append("## Verdict")
     findings = []
+    if blocked:
+        findings.append("%d session(s) are blocked on a lost turn outcome -- new input will not "
+                        "run there (`hermes sessions discard <id> --yes`)" % len(blocked))
     if concurrency is not None and concurrency >= pool_max:
         findings.append("concurrency (%d) is at or past the %d-connection read pool -- "
                         "lower it to about half the pool" % (concurrency, pool_max))
@@ -267,6 +316,7 @@ def build_report(minutes=180):
         "pool_max": pool_max,
         "pool_wait_s": wait_s,
         "concurrency": concurrency,
+        "blocked_admissions": blocked,
         "db_mb": db_mb,
         "wal_mb": wal_mb,
         "findings": findings,

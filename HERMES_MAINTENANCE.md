@@ -91,6 +91,9 @@ gateway also checkpointed a 64 MB WAL to 0.7 MB, which removes a second source o
 
 - every `held for` event in the window, grouped by caller, with the longest hold;
 - the write paths that gave up waiting (the user-visible "hung chat");
+- blocked turns: admissions fenced `unknown` (doctor's "input whose outcome was lost"),
+  which stop a session from running at all — the report prints the `hermes sessions discard`
+  command for each, because a blocked chat looks identical to a slow one from the UI;
 - configured `max_concurrent_sessions` vs the pool ceiling, with headroom/deficit;
 - observed pool peak, `state.db` and WAL size;
 - a verdict naming the cause rather than listing symptoms.
