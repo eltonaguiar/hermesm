@@ -1036,8 +1036,10 @@ def split_session(session_id, tail=20, pause=True):
             (session_id,)).fetchone()[0]
     finally:
         con.close()
-    title = "%s — continued %s" % (row["title"] or session_id[:12],
-                                     time.strftime("%Y-%m-%d"))
+    # sessions.title is UNIQUE, so the short id keeps a re-split from colliding with an
+    # earlier continuation of the same chat (and makes two continuations distinguishable).
+    title = "%s — continued %s (%s)" % (row["title"] or session_id[:12],
+                                         time.strftime("%Y-%m-%d"), new_id[:6])
     # `sessions rename` silently no-ops for a session created by a one-shot run, so the
     # title is written directly below with the rest of the continuation's metadata.
     print("  continuation: %s (%r)" % (new_id, title))

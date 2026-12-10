@@ -91,3 +91,10 @@ N messages, not a semantic summary of everything; the original is one `hermesm r
   ones worth backing up before a prune. Export them per-session, or don't prune.
 - Session timestamps are epoch floats (`started_at`), not ISO strings — comparing them to
   `date('now','-7 day')` silently matches everything.
+- A `hermes -z` run is stored as `source='oneshot'`, which `sessions list` and the desktop list
+  filter out by default, and it gets no title. A continuation has to be rewritten to
+  `source='local'` with a title or it is invisible next to the chat it continues.
+- `sessions.title` is UNIQUE and `sessions rename` silently no-ops on a one-shot session, so the
+  title is written directly, with a short id suffix to survive a re-split.
+- `hermes --resume <id> -z` is rejected by this build (`invalid_params`) even for a 30-message
+  session, which is why `hermesm split` seeds a new session instead of compacting the old one.
