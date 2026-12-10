@@ -945,7 +945,7 @@ def _session_row(session_id):
     try:
         con.row_factory = sqlite3.Row
         return con.execute(
-            "SELECT id, title, started_at, source FROM sessions WHERE id = ?",
+            "SELECT id, title, started_at, source, cwd FROM sessions WHERE id = ?",
             (session_id,)).fetchone()
     finally:
         con.close()
@@ -1009,9 +1009,13 @@ def split_session(session_id, tail=20, pause=True):
     prompt = digest + ("\n\nAcknowledge this handoff in one short line and wait for my "
                        "next instruction. Do not call any tools.")
     print("  creating continuation session ...")
+    # Sessions are workspace-scoped, so seed the continuation from the original's cwd;
+    # otherwise it lands in whatever workspace this menu was launched from.
+    cwd = row["cwd"] if "cwd" in row.keys() else None
+    argv = ["hermes", "-z", prompt] + (["--in", cwd] if cwd and os.path.isdir(cwd) else [])
+    print("  workspace: %s" % (cwd or "(menu cwd)"))
     try:
-        proc = subprocess.run(["hermes", "-z", prompt], capture_output=True, text=True,
-                              timeout=900)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=900)
     except (OSError, subprocess.SubprocessError) as exc:
         print("  error: %s" % exc)
         if pause:
