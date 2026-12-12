@@ -4,7 +4,9 @@ Backup of the **Hermes CLI menu** (`hermesm`) — a Windows-oriented Python menu
 launches and repairs the Hermes Agent stack: dashboard, gateway, desktop app, and
 the WhatsApp bridge's Node dependencies.
 
-Private backup repo. Last synced from `C:/Users/zerou` on 2026-12-10.
+Public backup repo (made public 2026-12-12 so upstream issues can link it). Last synced
+from `C:/Users/zerou` on 2026-12-12. The `bin/` wrappers and some paths still name that
+machine; see Restore below.
 
 ## Files
 
@@ -17,6 +19,8 @@ Private backup repo. Last synced from `C:/Users/zerou` on 2026-12-10.
 | `bin/hermesm.bat`, `bin/hermes_menu.bat`, `bin/hermesmenu.bat` | Same wrappers for `cmd.exe`. |
 | `WHATSAPP_FIX_HELPER.md` | Step-by-step reference printed by `hermesm fix-whatsapp`. |
 | `maintenance/health_snapshot.py` | Read-only health snapshot (~10 s): store size, huge sessions, mutex/lock warnings, bounded scratch size. |
+| `maintenance/update_doctor.py` | Is an update stuck or owed? Last hand-off stage, update marker, the running completion child and its py-spy stack, install-stamp vs HEAD. `--fix` performs the recovery. |
+| `maintenance/disk_report.py` | Bounded size report for `HERMES_HOME` (time budget, so it never hangs), plus `--prune-scratch N` and `--pm-gc`, both dry-run until `--apply`. |
 | `maintenance/hermes_maintenance.ps1` | Tiered archive (cron/subagent > 2 d, kanban > 3 d, rest > 7 d), optional prune, `sessions optimize` with the gateway guard paused, then a snapshot. |
 | `maintenance/export_archived_sessions.py` | Streams archived machine sessions to `.jsonl.gz` with a manifest (per-session counts + sha256), verified before any prune. |
 | `HERMES_MAINTENANCE.md` | What the maintenance scripts do, the measurements behind the tiers, and gotchas. |
@@ -27,6 +31,11 @@ Private backup repo. Last synced from `C:/Users/zerou` on 2026-12-10.
 ```
 hermesm                          # interactive menu
 hermesm health                   # read-only store/log snapshot (~10s)
+hermesm update-doctor            # is an update stuck/owed? stage, marker, stack, stamp
+hermesm update-doctor --fix --yes    # recover: kill the stuck tail, finish it, relaunch
+hermesm disk                     # bounded HERMES_HOME size report (~90s)
+hermesm disk --prune-scratch 7   # list old scratch clones (dry run; add --apply)
+hermesm disk --pm-gc --apply     # let Hermes drop tool versions nothing references
 hermesm maintenance --dry-run    # show what would be archived
 hermesm maintenance              # archive old machine sessions (nothing deleted)
 hermesm maintenance --stop-gateway          # also run sessions optimize
@@ -61,6 +70,20 @@ hermesm --help
   `state.db` size/WAL/free pages, sessions and messages, the largest sessions (resume
   latency scales with them), today's writer-mutex/lock/timeout warnings from the logs, and a
   time-capped `cache/scratch` size. ~10 s.
+- **Hermes update doctor** — names the step an update is stuck in, instead of the last
+  stage the build published. Reads `logs/desktop-update-handoff.log`, the
+  `.hermes-update-in-progress` marker (and whether its pids are alive), every
+  `source_completion.py` child with age/CPU/RSS, a `py-spy` stack when available, and
+  whether `install-stamp.json` still names HEAD. It calls out the post-update ACL walk
+  (`windows_home_acl`, upstream #143124) because that step runs for 25+ minutes at one
+  core on a large home and re-enters on every launch after a kill. `--fix --yes` does the
+  recovery: kill the hand-off tree, park the marker and the stale pause token, run the
+  tail with `HERMES_SKIP_WINDOWS_ACL_REPAIR=1` for one run, then relaunch the Desktop.
+- **Disk report** — `hermesm disk` measures the big trees under `HERMES_HOME` under a time
+  budget (a full walk of this home is minutes) and prints size with file counts, because
+  the entry count is what lengthens the next update's ACL walk. `--prune-scratch N` lists
+  `cache/scratch` clones untouched for N days, and `--pm-gc` runs Hermes' own
+  `pm gc`; both change nothing until `--apply`.
 - **Archive presets** — `hermesm archive-7d` (everything older than 7 days) and
   `hermesm archive-72h` (aggressive; add `--sources cron,subagent` to keep human chats),
   plus `hermesm history` for the archive log, backup paths and restore steps, and

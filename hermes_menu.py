@@ -687,6 +687,8 @@ MAINTENANCE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main
 SNAPSHOT_SCRIPT = os.path.join(MAINTENANCE_DIR, "health_snapshot.py")
 STALL_SCRIPT = os.path.join(MAINTENANCE_DIR, "stall_report.py")
 MAINTENANCE_SCRIPT = os.path.join(MAINTENANCE_DIR, "hermes_maintenance.ps1")
+UPDATE_DOCTOR_SCRIPT = os.path.join(MAINTENANCE_DIR, "update_doctor.py")
+DISK_SCRIPT = os.path.join(MAINTENANCE_DIR, "disk_report.py")
 
 
 def run_health_snapshot(pause=True):
@@ -730,6 +732,74 @@ def run_stall_report(minutes=180, pause=True):
     if pause:
         input("\nPress Enter to return to menu...")
     return rc
+
+
+def run_update_doctor(fix=False, assume_yes=False, relaunch=True, pause=True):
+    """Diagnose a stuck/owed `hermes update`; --fix performs the recovery.
+
+    Read-only by default. The report names the last hand-off stage, whether a
+    completion child is running, its py-spy stack, and whether the step is the
+    post-update ACL walk (upstream #143124). --fix kills the stuck tail, parks
+    the marker, finishes the tail with that step skipped for one run, relaunches.
+    """
+    print("\n-- Hermes update doctor%s --" % (" (fix)" if fix else " (read-only)"), flush=True)
+    if not os.path.exists(UPDATE_DOCTOR_SCRIPT):
+        print("Missing: %s" % UPDATE_DOCTOR_SCRIPT)
+        if pause:
+            input("\nPress Enter to return to menu...")
+        return 1
+    argv = [sys.executable, UPDATE_DOCTOR_SCRIPT]
+    if fix:
+        argv.append("--fix")
+        if assume_yes:
+            argv.append("--yes")
+        if not relaunch:
+            argv.append("--no-relaunch")
+    try:
+        rc = subprocess.run(argv).returncode
+    except OSError as exc:
+        print("Error: %s" % exc)
+        rc = 1
+    if pause:
+        input("\nPress Enter to return to menu...")
+    return rc
+
+
+def run_disk_report(extra_args=None, pause=True):
+    """Bounded size report for HERMES_HOME plus the two safe prunes.
+
+    Never deletes anything unless the forwarded flags include --apply with
+    --prune-scratch or --pm-gc.
+    """
+    print("\n-- Hermes disk report --", flush=True)
+    if not os.path.exists(DISK_SCRIPT):
+        print("Missing: %s" % DISK_SCRIPT)
+        if pause:
+            input("\nPress Enter to return to menu...")
+        return 1
+    argv = [sys.executable, DISK_SCRIPT] + list(extra_args or [])
+    try:
+        rc = subprocess.run(argv).returncode
+    except OSError as exc:
+        print("Error: %s" % exc)
+        rc = 1
+    if pause:
+        input("\nPress Enter to return to menu...")
+    return rc
+
+
+def disk_menu():
+    answer = input("Prune old cache/scratch clones? [y/N]: ").strip().lower()
+    if answer not in ("y", "yes"):
+        run_disk_report(pause=True)
+        return
+    days = input("Keep scratch untouched for how many days? [7]: ").strip() or "7"
+    run_disk_report(["--prune-scratch", days], pause=True)
+    confirm = input("Delete the entries listed above? [y/N]: ").strip().lower()
+    if confirm in ("y", "yes"):
+        run_disk_report(["--prune-scratch", days, "--apply"], pause=True)
+    else:
+        input("\nNothing deleted. Press Enter to return to menu...")
 
 
 def run_maintenance(stop_gateway=False, purge_days=0, dry_run=False, interactive=True):
@@ -1122,6 +1192,18 @@ def main():
                         print("--minutes needs a whole number of minutes")
                         raise SystemExit(2)
             raise SystemExit(0 if run_stall_report(minutes=minutes, pause=False) == 0 else 1)
+        if command in ("update-doctor", "updatedoctor", "update-status", "stuck-update"):
+            fix = "--fix" in args
+            return_code = run_update_doctor(
+                fix=fix,
+                assume_yes="--yes" in args,
+                relaunch="--no-relaunch" not in args,
+                pause=False,
+            )
+            raise SystemExit(return_code)
+        if command in ("disk", "disk-report", "space"):
+            forwarded = [a for a in args[1:] if a.startswith("--") or a.replace(".", "").isdigit()]
+            raise SystemExit(run_disk_report(forwarded, pause=False))
         if command in ("maintenance", "maint"):
             purge_days = 0
             if "--purge-days" in args:
@@ -1185,6 +1267,13 @@ def main():
             print("  (no arguments)           interactive menu")
             print("  health                   read-only store/log snapshot (~10s)")
             print("  stalls [--minutes N]     why a chat hung: mutex holders, pool ceiling (180)")
+            print("  update-doctor            is an update stuck/owed? stage, marker, stack, stamp")
+            print("     --fix [--yes]         recover: kill the stuck tail, finish it, relaunch")
+            print("     --no-relaunch         with --fix, do not start the Desktop afterwards")
+            print("  disk [--budget S]        bounded HERMES_HOME size report (default 90s)")
+            print("     --prune-scratch N     list cache/scratch entries untouched for N days")
+            print("     --pm-gc               run `hermes pm gc` (drops unreferenced tool versions)")
+            print("     --apply               with the two flags above, actually delete/run")
             print("  maintenance [flags]      archive old sessions, optimize, snapshot")
             print("     --dry-run             show what would be archived, change nothing")
             print("     --stop-gateway        stop the gateway so optimize can VACUUM")
@@ -1201,7 +1290,7 @@ def main():
             print("Helper doc: " + WHATSAPP_HELPER_DOC)
             return
         print("Unknown command: %s" % args[0])
-        print("Usage: hermesm [health|stalls|maintenance|fix-whatsapp] [-h]")
+        print("Usage: hermesm [health|stalls|update-doctor|disk|maintenance|fix-whatsapp] [-h]")
         raise SystemExit(2)
     items = [
         {
@@ -1239,6 +1328,16 @@ def main():
             "label": "Hermes health snapshot (read-only, ~10s)",
             "cmd": "hermesm health  (store size, huge sessions, mutex warnings, scratch size)",
             "handler": run_health_snapshot,
+        },
+        {
+            "label": "Hermes update doctor (is an update stuck? why?)",
+            "cmd": "hermesm update-doctor  (last stage, marker, tail stack, install stamp)",
+            "handler": lambda: run_update_doctor(pause=True),
+        },
+        {
+            "label": "Hermes disk report (bounded size, safe prune of old scratch)",
+            "cmd": "hermesm disk [--prune-scratch N] [--pm-gc] [--apply]",
+            "handler": disk_menu,
         },
         {
             "label": "Hermes maintenance (archive old sessions, optimize, snapshot)",
