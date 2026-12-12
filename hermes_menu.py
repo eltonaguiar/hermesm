@@ -11,6 +11,17 @@ import subprocess
 import sys
 import time
 
+from coms_dashboard import (
+    ComsUnavailable,
+    DASHBOARD_PORT,
+    coms_check_text,
+    dashboard_url,
+    list_topics,
+    read_note,
+    send_message,
+    start_dashboard,
+)
+
 MSIX_PACKAGE = "NousResearchInc.HermesAgent"
 API_PORT = 8642
 WHATSAPP_BRIDGE_PORT = 3002
@@ -1172,6 +1183,112 @@ def archive_72h():
     archive_sessions(3)
 
 
+# --- COMS submenu -------------------------------------------------------------
+
+def coms_launch_dashboard():
+    """Start the stdlib COMS web dashboard and open the browser."""
+    print("\n-- Launch COMS web dashboard --")
+    url = dashboard_url(DASHBOARD_PORT)
+    print("Dashboard: " + url)
+    dashboard_script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "coms_dashboard.py")
+    try:
+        subprocess.Popen(
+            [sys.executable, dashboard_script, "--port", str(DASHBOARD_PORT)])
+        print("Started in a separate window. Close that window to stop it.")
+    except OSError as exc:
+        print("Could not start the dashboard: %s" % exc)
+    input("\nPress Enter to return to menu...")
+
+
+def coms_list_topics_menu():
+    print("\n-- COMS topics (read-only) --")
+    prefix = input("Prefix filter (Enter for all): ").strip()
+    try:
+        topics = list_topics(prefix or None)
+    except ComsUnavailable as exc:
+        print(exc)
+        input("\nPress Enter to return to menu...")
+        return
+    if not topics:
+        print("(no topics matched)")
+    else:
+        for item in topics[:200]:
+            size = "%d B" % item["size"] if item["size"] else "empty"
+            print("  %-72s %10s" % (item["topic"], size))
+        if len(topics) > 200:
+            print("  … and %d more (use a prefix filter to narrow)" % (len(topics) - 200))
+    input("\nPress Enter to return to menu...")
+
+
+def coms_read_note_menu():
+    print("\n-- Read a COMS note --")
+    topic = input("Topic: ").strip()
+    if not topic:
+        print("no topic given")
+        input("\nPress Enter to return to menu...")
+        return
+    body, err = read_note(topic)
+    if err:
+        print(err)
+    else:
+        print(body)
+    input("\nPress Enter to return to menu...")
+
+
+def coms_add_message_menu():
+    print("\n-- Post a message to COMS (explicit, retained) --")
+    topic = input("Topic: ").strip()
+    if not topic:
+        print("no topic given")
+        input("\nPress Enter to return to menu...")
+        return
+    message = input("Message: ")
+    print("Sending retained message to %s ..." % topic)
+    ok, out = send_message(topic, message)
+    print(out)
+    input("\nPress Enter to return to menu...")
+
+
+def coms_check_menu():
+    print(coms_check_text())
+    input("\nPress Enter to return to menu...")
+
+
+coms_items = [
+    {
+        "label": "Launch COMS web dashboard",
+        "cmd": "hermesm coms-dashboard  (stdlib server on 127.0.0.1:8787)",
+        "handler": coms_launch_dashboard,
+    },
+    {
+        "label": "List COMS topics/notes (read-only)",
+        "cmd": "hermesm coms-topics [prefix]",
+        "handler": coms_list_topics_menu,
+    },
+    {
+        "label": "Read a note (prompt for topic)",
+        "cmd": "hermesm coms-note <topic>",
+        "handler": coms_read_note_menu,
+    },
+    {
+        "label": "Add / post a message to COMS (explicit, retained)",
+        "cmd": "hermesm coms-add <topic> <message>",
+        "handler": coms_add_message_menu,
+    },
+    {
+        "label": "Check COMS health / errors",
+        "cmd": "hermesm coms-check  (broker reachability + coms guard)",
+        "handler": coms_check_menu,
+    },
+]
+
+
+def coms_menu():
+    """Nested COMS submenu (rendered by the existing run_menu loop)."""
+    run_menu("COMS Menu", coms_items)
+
+
 def main():
     args = [a for a in sys.argv[1:]]
     if args:
@@ -1262,6 +1379,54 @@ def main():
                 print("Usage: hermesm restore <session-id>")
                 raise SystemExit(2)
             raise SystemExit(restore_session(args[1], pause=False))
+        if command in ("coms-menu", "coms_menu"):
+            coms_menu()
+            raise SystemExit(0)
+        if command in ("coms-dashboard", "coms_dashboard"):
+            port = DASHBOARD_PORT
+            if "--port" in args:
+                index = args.index("--port")
+                try:
+                    port = int(args[index + 1])
+                except (IndexError, ValueError):
+                    print("--port needs a port number")
+                    raise SystemExit(2)
+            start_dashboard(port, open_browser="--no-browser" not in args)
+            raise SystemExit(0)
+        if command in ("coms-topics", "coms_topics"):
+            prefix = None
+            if len(args) > 1 and not args[1].startswith("-"):
+                prefix = args[1]
+            try:
+                topics = list_topics(prefix)
+            except ComsUnavailable as exc:
+                print(exc)
+                raise SystemExit(1)
+            for item in topics:
+                size = "%d B" % item["size"] if item["size"] else "empty"
+                print("%-72s %10s" % (item["topic"], size))
+            raise SystemExit(0)
+        if command in ("coms-note", "coms_note"):
+            if len(args) < 2:
+                print("Usage: hermesm coms-note <topic>")
+                raise SystemExit(2)
+            body, err = read_note(args[1])
+            if err:
+                print(err)
+                raise SystemExit(1)
+            print(body)
+            raise SystemExit(0)
+        if command in ("coms-add", "coms_add"):
+            if len(args) < 3:
+                print("Usage: hermesm coms-add <topic> <message>")
+                raise SystemExit(2)
+            message = " ".join(args[2:])
+            ok, out = send_message(args[1], message)
+            print(out)
+            raise SystemExit(0 if ok else 1)
+        if command in ("coms-check", "coms_check"):
+            print(coms_check_text())
+            raise SystemExit(0)
         if command in ("-h", "--help", "help"):
             print("Usage: hermesm [COMMAND]")
             print("  (no arguments)           interactive menu")
@@ -1287,10 +1452,18 @@ def main():
             print("  split <session-id>       seed a small continuation from a huge session")
             print("     --tail N              messages of recent context to carry over (20)")
             print("  fix-whatsapp [--restart] repair PM npm, bridge deps, dependency stamp")
+            print("  coms-menu               open the nested COMS submenu")
+            print("  coms-dashboard          start the web dashboard + open the browser")
+            print("     --no-browser         with coms-dashboard, do not open a browser")
+            print("     --port N             dashboard port (default 8787)")
+            print("  coms-topics [prefix]    list COMS retained notes/topics (read-only)")
+            print("  coms-note <topic>       read one COMS note")
+            print("  coms-add <topic> <msg>  post a message to COMS (explicit, retained)")
+            print("  coms-check              COMS health / error check (broker + coms guard)")
             print("Helper doc: " + WHATSAPP_HELPER_DOC)
             return
         print("Unknown command: %s" % args[0])
-        print("Usage: hermesm [health|stalls|update-doctor|disk|maintenance|fix-whatsapp] [-h]")
+        print("Usage: hermesm [health|stalls|update-doctor|disk|maintenance|fix-whatsapp|coms-menu|coms-check] [-h]")
         raise SystemExit(2)
     items = [
         {
@@ -1358,6 +1531,11 @@ def main():
             "label": "Archive history, backup paths and restore steps",
             "cmd": "hermesm history  (maintenance/history.jsonl + exports + restore how-to)",
             "handler": history_report,
+        },
+        {
+            "label": "COMS - view/monitor the inter-agent bus",
+            "cmd": "hermesm coms-menu  (submenu: dashboard, topics, notes, send, health)",
+            "handler": coms_menu,
         },
     ]
     run_menu("Hermes Menu", items)

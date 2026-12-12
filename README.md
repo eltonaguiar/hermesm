@@ -15,6 +15,7 @@ machine; see Restore below.
 | `hermes_menu.py` | The menu itself: all logic (~738 lines). |
 | `hermesm.py` | Alias entry point → `from hermes_menu import main`. |
 | `hermesmenu.py` | Alias entry point → `from hermes_menu import main`. |
+| `coms_dashboard.py` | COMS submenu support + stdlib-only web dashboard (`127.0.0.1:8787`). |
 | `bin/hermesm`, `bin/hermes_menu`, `bin/hermesmenu` | Git-Bash wrappers so the bare command name works from `PATH`. |
 | `bin/hermesm.bat`, `bin/hermes_menu.bat`, `bin/hermesmenu.bat` | Same wrappers for `cmd.exe`. |
 | `WHATSAPP_FIX_HELPER.md` | Step-by-step reference printed by `hermesm fix-whatsapp`. |
@@ -47,6 +48,12 @@ hermesm history                  # archive log, backup paths, and restore steps
 hermesm restore <session-id>     # un-hide one archived session (the CLI has no undo)
 hermesm fix-whatsapp             # repair PM npm + bridge deps + dependency stamp
 hermesm fix-whatsapp --restart   # repair, restart the gateway, verify the bridge port
+hermesm coms-menu               # open the nested COMS submenu
+hermesm coms-dashboard          # start the web dashboard + open the browser (--no-browser to skip)
+hermesm coms-topics [prefix]    # list COMS retained notes/topics (read-only)
+hermesm coms-note <topic>       # read one COMS note
+hermesm coms-add <topic> <msg>  # post a message to COMS (explicit, retained)
+hermesm coms-check              # COMS health / error check (broker + coms guard)
 hermesm --help
 ```
 
@@ -93,6 +100,14 @@ hermesm --help
   optionally prunes archived machine rows, pauses `\Hermes_Gateway_Guard`, stops the
   gateway, runs `sessions optimize`, and restarts both in a `finally` block. Non-destructive
   unless `--purge-days` is passed. See `HERMES_MAINTENANCE.md`.
+- **COMS submenu** - `hermesm coms-menu` (or the "COMS - view/monitor the inter-agent bus"
+  top-level item) opens a nested submenu: launch the web dashboard, list topics/notes,
+  read a note, post an explicit retained message, and check health/errors. Works without
+  the interactive menu via `coms-dashboard`, `coms-topics`, `coms-note`, `coms-add`,
+  `coms-check`. The dashboard is stdlib-only (`coms_dashboard.py`) on
+  `127.0.0.1:8787` with a client-side filter, a compose-send tab (the only write path),
+  and a health tab. If COMS is missing or the broker is unreachable it prints a friendly,
+  diagnostic setup message (points at the protocol repo) instead of crashing.
 
 ## Key paths and ports
 
