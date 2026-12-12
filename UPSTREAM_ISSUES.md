@@ -17,6 +17,10 @@ recovery is deleting history.
 | --- | --- | --- |
 | Grouped lifecycle issue | https://github.com/NousResearch/hermes-agent/issues/167717 | Covers archive-has-no-undo, `--resume` + `-z` → `invalid_params`, stale `message_count`, `optimize` never getting the store, streaming export — none of which were filed |
 | Measured comment | https://github.com/NousResearch/hermes-agent/issues/162016#issuecomment-7601757214 | The 56.8 s writer-mutex hold belongs to the existing read-starves-writes report; filing it again would be a duplicate |
+| 2026-12-12: stuck update, two comments | https://github.com/NousResearch/hermes-agent/issues/143124 | Elevated `windows_home_acl` walk: reproduced on v1.0.2 from the Desktop's Update button. First comment: evidence + recovery. Second: measured disk/home numbers and the prioritised asks for updater, doctor and UI |
+| 2026-12-12: public repo | https://github.com/eltonaguiar/hermesm | Linked from #143124 so the scripts (`update_doctor.py`, `disk_report.py`, `stall_report.py`) can be read rather than re-described |
+| 2026-12-12: writer-lock evidence | https://github.com/NousResearch/hermes-agent/issues/157132 | `_append_detached_result` holds the writer 230 s on an **824 MB** store (17 times in 4 h) while the read pool sits at 3/8. Comment adds the queue-invisibility chain instead of a new report |
+| 2026-12-12: kernel memory | https://github.com/NousResearch/hermes-agent/issues/168779 | No byte cap exists and 49 kernel dirs leaked in a day; nothing similar in the tracker |
 
 Deliberately **not** filed again, to avoid spamming the tracker: writer-mutex contention (#162016),
 compression-trigger semantics (#58745, #149138, #166412), doctor scratch on NTFS junctions (#156487).
@@ -187,6 +191,83 @@ session can never be compacted except by opening the desktop UI.
 Every `--min-messages` / `--max-messages` filter and per-session report is therefore wrong on
 exactly the sessions that cause the stalls. **Ask:** maintain it on append (or compute it), and add
 `sessions repair --counts` for existing stores.
+
+## 12. A prompt can be accepted and never shown (vendor fix, P2; reported in #157132)
+
+Filed as evidence on https://github.com/NousResearch/hermes-agent/issues/157132, not as a new
+issue: the trigger is the existing `_append_detached_result` writer hold.
+
+Three states, one shared cause (`state.db` has one writer; a prompt is not in the transcript
+until that writer takes it):
+
+| State | What is stored | What the user sees |
+| --- | --- | --- |
+| Queue | `session_admissions` row, `status='queued'` (cap 32) | Sent, nothing runs, no ETA |
+| Refused | nothing (`admit` timed out at 20 s patience) | Generic error; words are gone unless the client retries |
+| Accepted, never claimed | `session_admissions` only, FIFO paused behind an `unknown` head | Composer cleared, message never appears |
+
+Measured 2026-12-12 on this host (v1.0.2, `state.db` 824 MB):
+
+```
+hermesm stalls --minutes 240
+  mutex hold events: 23; longest 230.3s at 09:45:36
+    _store/detached_results:_append_detached_result  x17, max 230.3s
+  blocked turns: none
+  pool 8, max_concurrent_sessions 5, peak in use 3/8, waits 0
+```
+
+```
+2026-12-10 13:17:32 WARNING gateway.session_controls: prompt.submit storage failure …
+  database is locked (in-process state.db writer mutex exceeded write patience)
+2026-12-10 13:17:55 INFO gateway.run: response ready: … time=1101.7s
+```
+
+Code path: `prompt.submit` -> `admissions.admit` -> `admit_session_input`
+(`persistence/sqlite/authority/_admission_store.py:120`) inside
+`holder._execute_write(...)`, patience `_WRITE_PATIENCE_S = 20.0`
+(`persistence/sqlite/_holder.py:256`); transcript writes get 60 s. The desktop has no copy for
+`storage_unavailable` outside tests, and renders the transcript, not the admission FIFO.
+
+**Workaround now:** `hermesm stalls` names the holder; if a chat is stuck behind a lost turn,
+`hermes sessions discard <admission-id>` (or `/discard` in chat, `/reset` to drop the session).
+**Ask:** fix the holder; and show queued/lost input in the client so a silent loss becomes a
+visible state.
+
+## 13. Code kernels have no byte cap, and their temp dirs are never reaped (vendor fix, P2)
+
+Measured 2026-12-12, v1.0.2, one Desktop window, no turn in flight:
+
+```
+5 live kernels, all idle (0.0s CPU / 60s), 1369 MB total
+  hermes_kernel_akdym76c   1135 MB  <- parked, nothing running
+  hermes_kernel_q3s1hoz1     86 MB
+  hermes_kernel_kg0mh3xd     84 MB
+  hermes_kernel_c7epjv7y     32 MB
+  hermes_kernel_f3ss45pj     32 MB
+$env:TEMP\hermes_kernel_*  -> 54 dirs, 5 live owners -> 49 orphans
+whole Hermes tree: ~3.0-3.4 GB (gateway 689 MB, renderer 631 MB, 3 node, gpu, utilities)
+```
+
+`code_execution.max_session_kernels` (4) and `kernel_idle_timeout` (1800 s) bound the *count*
+and the *idle time*, not the bytes. One kernel that imported pandas/numpy and built frames is
+~1 GB, so the ceiling is 4 x (largest footprint) — held for 30 idle minutes by design. Eviction
+picks by age, so a 32 MB kernel can be reaped while the 1 GB one stays.
+
+Second half: every spawn leaves an empty `hermes_kernel_*` dir behind; the idle reaper
+(`tools/code_kernel.py:829-847`) reaps processes, not scratch dirs. 49 orphans in one day.
+
+**Ask:** `max_kernel_bytes` (evict by RSS too), per-kernel rows in `status`/`doctor`
+(pid, session, idle s, MB), and remove the temp dir on exit/reap plus a sweep of ownerless dirs
+at gateway start.
+
+## Spawn costs worth watching (not filed)
+
+| Observation | Number | Why it is not a separate issue |
+| --- | --- | --- |
+| Every MCP server started with `npx` keeps a permanent `npx-cli.js` parent | 2 node procs, 41 + 47 MB | `tools/mcp/transport.py` already resolves managed launchers; ask upstream instead of filing |
+| Idle gateway CPU | 14.3 s / 60 s (24 % of one core) with all Python threads idle in a dump | No top frame yet, so not provable |
+| Desktop renderer RSS | 631 MB at ~45 min, idle | Needs a heap profile to attribute |
+| `whoami.exe /USER` on Git-for-Windows PATH broke boot | `service_identity_unverified` (2026-12-08) | Already fixed upstream (`hermes_platform/resolver/windows_system.py`, #157356) |
 
 ## Read-pool ceiling vs concurrency: reads holding the writer mutex (measured 2026-12-10)
 

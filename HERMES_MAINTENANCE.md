@@ -101,6 +101,14 @@ gateway also checkpointed a 64 MB WAL to 0.7 MB, which removes a second source o
 Use it *before* restarting anything: the log evidence survives the restart, but a restart
 checkpoints the WAL, so the WAL observation does not.
 
+What the numbers mean for a user: a prompt is written to `state.db` under one writer, and the
+admission has 20 s of patience (transcript writes 60 s). A hold longer than that refuses the
+send with `storage_unavailable` and stores nothing; a prompt admitted while the FIFO is paused
+(an `unknown` head after a restart) lives only in `session_admissions`, so the chat renders
+nothing and the composer has already cleared. That silent-loss chain is written up, with this
+host's numbers, in `UPSTREAM_ISSUES.md` section 12 and
+https://github.com/NousResearch/hermes-agent/issues/157132.
+
 ## Diagnosing a stuck update (`hermesm update-doctor`)
 
 Measured 2026-12-12 on this host: the Desktop's Update button sat on "Packaging the
