@@ -21,6 +21,7 @@ recovery is deleting history.
 | 2026-12-12: public repo | https://github.com/eltonaguiar/hermesm | Linked from #143124 so the scripts (`update_doctor.py`, `disk_report.py`, `stall_report.py`) can be read rather than re-described |
 | 2026-12-12: writer-lock evidence | https://github.com/NousResearch/hermes-agent/issues/157132 | `_append_detached_result` holds the writer 230 s on an **824 MB** store (17 times in 4 h) while the read pool sits at 3/8. Comment adds the queue-invisibility chain instead of a new report |
 | 2026-12-12: kernel memory | https://github.com/NousResearch/hermes-agent/issues/168779 | No byte cap exists and 49 kernel dirs leaked in a day; nothing similar in the tracker |
+| 2026-12-12: idle CPU | https://github.com/NousResearch/hermes-agent/issues/168783 | py-spy proof that an idle gateway spends 24-29 % of a core on a 0.5 s watcher and two `state_meta` scans; no existing issue named a frame |
 
 Deliberately **not** filed again, to avoid spamming the tracker: writer-mutex contention (#162016),
 compression-trigger semantics (#58745, #149138, #166412), doctor scratch on NTFS junctions (#156487).
@@ -260,12 +261,39 @@ Second half: every spawn leaves an empty `hermes_kernel_*` dir behind; the idle 
 (pid, session, idle s, MB), and remove the temp dir on exit/reap plus a sweep of ownerless dirs
 at gateway start.
 
+## 14. An idle gateway burns a quarter of a core (vendor fix, P2)
+
+Filed 2026-12-12 as https://github.com/NousResearch/hermes-agent/issues/168783. Measured with
+`py-spy record --duration 60 --rate 100`: **1737 samples = 17.4 s of CPU in 60 s** on a gateway
+with no turn, no heartbeat and no active `/loop`.
+
+| % of CPU | leaf | caller |
+| --- | --- | --- |
+| 11.1 | `realpath` | `Path.resolve` in `ProfileScope.__post_init__` -> `_canonical_dir`, from the 0.5 s change watcher |
+| 8.5 | `StoreHolder._read_all` | `state_meta.list_prefix` from `list_active_loops` |
+| 2.8 | `Path.stat` | `FileBackend.version_path` |
+| 1.7 | `Path.stat` | `unlink_files_older_than` |
+| 1.5 | `StoreHolder._read_all` | `restore_heartbeat_watches.scan`, every 5 s |
+| 1.0 | `Path.stat` | `_watcher_mtime_ns` |
+| 4.4 | `IocpProactor._poll` | idle asyncio |
+| 2.9 | `SSLSocket.read` | idle network |
+
+The two triggers are timers, not work: `_ensure_skin_watcher._loop` sleeps **0.5 s** and rebuilds a
+`ProfileScope` per signature (which resolves the path again), and `POLL_SECONDS = 5.0` drives a
+`list_prefix` over a `state_meta` with **46,275 rows** (569 admission-worker rows, 365 policy rows,
+7 loop rows, none active) to learn that nothing is due.
+
+**Ask:** cache the canonical scope, gate both pollers on a revision row, and make the watcher tick
+adaptive (fast while a client is connected).
+
+Reproduce with `maintenance/agg_profile.py` (this repo) on a py-spy raw profile.
+
 ## Spawn costs worth watching (not filed)
 
 | Observation | Number | Why it is not a separate issue |
 | --- | --- | --- |
 | Every MCP server started with `npx` keeps a permanent `npx-cli.js` parent | 2 node procs, 41 + 47 MB | `tools/mcp/transport.py` already resolves managed launchers; ask upstream instead of filing |
-| Idle gateway CPU | 14.3 s / 60 s (24 % of one core) with all Python threads idle in a dump | No top frame yet, so not provable |
+| Idle gateway CPU | 24-29 % of one core | **Now proven and filed** as #168783 |
 | Desktop renderer RSS | 631 MB at ~45 min, idle | Needs a heap profile to attribute |
 | `whoami.exe /USER` on Git-for-Windows PATH broke boot | `service_identity_unverified` (2026-12-08) | Already fixed upstream (`hermes_platform/resolver/windows_system.py`, #157356) |
 
