@@ -341,3 +341,45 @@ build: doctor runs no integrity check on that path, removing WAL sidecars under 
 gateway is the second-writer corruption path, and renaming discards every conversation. A
 one-line doctor note that `/` is not POSIX root under MSYS would prevent more damage than
 all three.
+
+## 2026-12-12 — idle wakeup cost: issue, patch, pull request
+
+`NousResearch/hermes-agent#168783` reports that an idle gateway burns 24–29 % of one core. The
+60 s `py-spy` profile names the causes; `PR #168806` fixes four of them.
+
+| Cost | Cadence | Fix |
+| --- | --- | --- |
+| `_canonical_dir` (one `Path.resolve` per `ProfileScope`) | many per 0.5 s tick | 60 s memo, 1,024 keys |
+| `list_active_loops` | 5 s per store | read `loops_revision:v1`, walk on a move |
+| `store_has_active_loop` (the watcher's idle gate) | 5 s per profile, before the call above | same revision, memo keyed by store |
+| `store_active_heartbeat_ids` | 5 s | read `heartbeats_revision:v1` |
+
+Measured on the same store, old files vs patched: `list_active_loops` 3.698 → 2.708 ms,
+`profile_scope` 0.5469 → 0.3906 ms. Checks: `tools/check_loops_gate.py` (11) and
+`tools/check_heartbeat_gate.py` (5), stub stores only.
+
+Two things the PR says out loud, and so does this file:
+
+- **No end-to-end gateway CPU number.** The gateway that was profiled runs from the packaged payload,
+  so patched code cannot be loaded there; a second `HERMES_HOME` bootstraps an isolated runtime
+  instead of running. The numbers above are per call, not whole process.
+- **One trade.** A write that bypasses `loops.py` / `save_heartbeat` and does not bump its revision is
+  not seen until something bumps. Only those modules write those keys today.
+
+Status at write time: PR open, mergeable, 0 CI checks started (first-time-contributor approval is the
+likely reason).
+
+## 2026-12-12 — the renderer's 692 MB, named
+
+A heap snapshot from the Desktop renderer (`Heap-20261212T113604.heapsnapshot`, 282 MB of JSON)
+contains **248 MB of live heap**, not 692 MB; the rest is V8/Blink non-heap, code pages, GPU buffers
+and working-set slack. Biggest items:
+
+- 65 MB of external strings — the app's **own bundle source**
+  (`import{o as e,r as t}from"./rolldown-runtime-…"`, `const __vite__mapDeps=…`)
+- 29 MB of array buffers, 36 MB of JIT code
+- the ~1.15 MB system prompt is the largest readable string; the whole string pool is 40 MB
+
+No leak, no transcript weight, no media cache. Tools: `maintenance/heap_top.py` (aggregate) and
+`maintenance/heap_owners.py` (incoming-edge owner walk). Caveat: taken with DevTools open, which
+retains script source, so a normal-window snapshot would report less.
