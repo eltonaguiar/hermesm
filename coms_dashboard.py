@@ -611,11 +611,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _send_text(self, text, status=200, ctype="text/html; charset=utf-8"):
         payload = text.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
+            # a browser that navigates away mid-response must not kill the server
+            return
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
