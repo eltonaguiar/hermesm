@@ -6,21 +6,10 @@ import json
 import os
 import re
 import socket
-import sqlite3
+import stat
 import subprocess
 import sys
 import time
-
-from coms_dashboard import (
-    ComsUnavailable,
-    DASHBOARD_PORT,
-    coms_check_text,
-    dashboard_url,
-    list_topics,
-    read_note,
-    send_message,
-    start_dashboard,
-)
 
 MSIX_PACKAGE = "NousResearchInc.HermesAgent"
 API_PORT = 8642
@@ -291,12 +280,12 @@ def run_gateway_command(title, action):
     if is_restart:
         print("\n-- Post-restart verification --")
         if wait_for_port_listening(API_PORT, timeout=30):
-            print("✓ API server listening on http://127.0.0.1:%d" % API_PORT)
+            print("[OK] API server listening on http://127.0.0.1:%d" % API_PORT)
             wa_port = configured_bridge_port()
             wa_ok = port_is_listening(wa_port)
             print("WhatsApp bridge port %d: %s" % (wa_port, "listening" if wa_ok else "not listening"))
         else:
-            print("✗ API server NOT listening on http://127.0.0.1:%d after 30s" % API_PORT)
+            print("[X] API server NOT listening on http://127.0.0.1:%d after 30s" % API_PORT)
             print("The restart may have failed. Check gateway.log for details.")
     input("\nPress Enter to return to menu...")
 
@@ -307,7 +296,25 @@ def hermes_agent_dir():
 
 
 def whatsapp_bridge_dir():
-    """Bridge directory Hermes resolves first, else the legacy HERMES_HOME copy."""
+    """The bridge directory the GATEWAY actually resolves.
+
+    A read-only install tree (the Microsoft Store payload) is mirrored to
+    HERMES_HOME by gateway.platforms.whatsapp_common.resolve_whatsapp_bridge_dir(),
+    and that mirror is the copy the adapter spawns. Repairing only the agent
+    checkout repaired a copy the gateway never ran -- which is how `fix-whatsapp`
+    could report success while WhatsApp stayed parked on whatsapp_npm_install_failed.
+    """
+    try:
+        agent = hermes_agent_dir()
+        if agent and agent not in sys.path:
+            sys.path.insert(0, agent)
+        os.environ.setdefault("HERMES_HOME", HERMES_HOME)
+        from gateway.platforms.whatsapp_common import resolve_whatsapp_bridge_dir
+        resolved = str(resolve_whatsapp_bridge_dir())
+        if os.path.isfile(os.path.join(resolved, "package.json")):
+            return resolved
+    except Exception:
+        pass
     for candidate in (
         os.path.join(hermes_agent_dir(), "scripts", "whatsapp-bridge"),
         os.path.join(HERMES_HOME, "scripts", "whatsapp-bridge"),
@@ -372,7 +379,80 @@ def _tail(text, limit=1200):
     return (text or "").strip()[-limit:]
 
 
-def verify_bridge_deps(bridge_dir, env):
+def clear_readonly_tree(root):
+    """Remove read-only bits under *root*; return how many files were cleared.
+
+    The bridge mirror inherits read-only bits from the WindowsApps install
+    tree (shutil.copytree preserves them), and npm cannot rewrite a
+    read-only package-lock.json -- that is the "Access is denied." failure.
+    Clearing the bits lets a real `npm install` run, peer deps included.
+    """
+    cleared = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            try:
+                mode = os.stat(path).st_mode
+                if not mode & stat.S_IWRITE:
+                    os.chmod(path, mode | stat.S_IWRITE)
+                    cleared += 1
+            except OSError:
+                continue
+    return cleared
+
+
+def bridge_port_owner(port):
+    """(pid, command_line) of the process listening on *port*, else (None, "")."""
+    pid = port_listener_pid(port)
+    if not pid:
+        return None, ""
+    cmdline = _powershell(
+        "(Get-CimInstance Win32_Process -Filter \"ProcessId=%d\").CommandLine" % pid)
+    return pid, " ".join(cmdline.splitlines()).strip()
+
+
+def session_logged_out(sess_dir):
+    """True when a logged-out marker sits in (or beside) the session dir.
+
+    The bridge writes `session.logged-out-backup` when WhatsApp logs the
+    device out (401 device_removed). fix-whatsapp never re-pairs -- that
+    needs `hermes whatsapp` (QR/passkey) -- but it must *detect* this state
+    instead of reporting a healthy-looking repair.
+    """
+    for where in (sess_dir, os.path.dirname(os.path.abspath(sess_dir))):
+        try:
+            names = os.listdir(where)
+        except OSError:
+            continue
+        if any(n.lower() == "session.logged-out-backup" for n in names):
+            return True
+    return False
+
+
+def health_failure_kind(exc):
+    """Classify a bridge /health failure.
+
+    HTTP 401 -> "auth401": a bridge IS listening but rejected our bearer
+    token (foreign/stale-token bridge on the port, or .bridge-token rotated
+    under a running bridge). That is a port/token problem -- emphatically
+    NOT a WhatsApp logout, and must never corroborate one. Anything else
+    (connection refused, timeout, ...) -> "down".
+    """
+    return "auth401" if getattr(exc, "code", None) == 401 else "down"
+
+
+def logged_out_corroborated(marker, creds_ok, healthy):
+    """True only when a logged-out marker is corroborated as a LIVE logout:
+    creds invalid, or a health JSON actually answered with a non-connected
+    status. healthy=None (health unreachable/401/no-token) never
+    corroborates -- a marker beside a valid session whose bridge is merely
+    down (or foreign) needs a bridge start/token fix, not a re-pair.
+    """
+    return bool(marker) and ((not creds_ok)
+                             or (healthy is not None and healthy != "connected"))
+
+
+def verify_bridge_deps(bridge_dir, env, check_peers=True):
     """Import every declared dependency with the managed Node the bridge uses."""
     try:
         _, find_node_executable, _ = _load_pm_modules()
@@ -384,6 +464,13 @@ def verify_bridge_deps(bridge_dir, env):
             names = sorted((json.load(fh).get("dependencies") or {}).keys())
     except (OSError, ValueError):
         names = []
+    # Baileys needs link-preview-js as a *peer* dependency: it is not declared
+    # in package.json, so a declared-only import check passes while link
+    # previews throw ERR_MODULE_NOT_FOUND. Check it explicitly.
+    if check_peers and os.path.isdir(
+            os.path.join(bridge_dir, "node_modules", "@whiskeysockets", "baileys")):
+        if "link-preview-js" not in names:
+            names.append("link-preview-js")
     if not names:
         return True
     script = (
@@ -449,12 +536,22 @@ def restart_gateway_for_whatsapp(assume_yes=True):
     port = configured_bridge_port()
     print("\n-- Post-restart verification --")
     if not wait_for_port_listening(port, timeout=60):
-        print("✗ No WhatsApp bridge listening on 127.0.0.1:%d after 60s" % port)
+        print("[X] No WhatsApp bridge listening on 127.0.0.1:%d after 60s" % port)
         return False
-    print("✓ WhatsApp bridge listening on 127.0.0.1:%d" % port)
-    state, error = whatsapp_gateway_state()
+    print("[OK] WhatsApp bridge listening on 127.0.0.1:%d" % port)
+    # The port comes up before the gateway finishes connecting the platform;
+    # poll the recorded state instead of trusting a single read.
+    deadline = time.time() + 90
+    state, error = "", ""
+    while time.time() < deadline:
+        state, error = whatsapp_gateway_state()
+        if state == "connected" or error:
+            break
+        time.sleep(3)
     print("Gateway reports WhatsApp: %s%s" % (
         state or "unknown", " (%s)" % error if error else ""))
+    if state != "connected":
+        print("Run `hermesm whatsapp diagnose` for bridge/session detail.")
     return state == "connected"
 
 
@@ -464,7 +561,7 @@ def fix_whatsapp(restart=False, interactive=True):
     print("Step-by-step reference: " + WHATSAPP_HELPER_DOC)
     bridge_dir = whatsapp_bridge_dir()
     if not bridge_dir:
-        print("✗ No WhatsApp bridge directory under " + HERMES_HOME)
+        print("[X] No WhatsApp bridge directory under " + HERMES_HOME)
         print("  Expected: <HERMES_HOME>/hermes-agent/scripts/whatsapp-bridge")
         return False
     print("\nBridge directory: " + bridge_dir)
@@ -472,21 +569,62 @@ def fix_whatsapp(restart=False, interactive=True):
     try:
         npm = ensure_pm_npm()
     except Exception as exc:
-        print("✗ PM could not provide npm: %s" % exc)
+        print("[X] PM could not provide npm: %s" % exc)
         print("  Remediation: run `hermes pm install`, then retry (see the helper doc).")
         return False
     if not npm:
-        print("✗ PM still reports no npm binary.")
+        print("[X] PM still reports no npm binary.")
         print("  Remediation: run `hermes pm install`, then retry (see the helper doc).")
         return False
-    print("✓ npm: " + npm)
+    print("[OK] npm: " + npm)
+
+    # A *selected* npm can still be broken (half-extracted PM store). Smoke-test
+    # it before trusting an install against the live bridge tree.
+    try:
+        ver = subprocess.run([npm, "--version"], capture_output=True, text=True, timeout=30)
+        if ver.returncode != 0:
+            print("[X] PM npm does not run: %s" % _tail(ver.stderr or ver.stdout))
+            print("  Remediation: run `hermes pm install`, then retry.")
+            return False
+        print("[OK] npm runs: %s" % (ver.stdout or "").strip())
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("[X] PM npm could not run: %s" % exc)
+        print("  Remediation: run `hermes pm install`, then retry.")
+        return False
+
+    # Preflight: a stray/manual bridge holding the configured port fights the
+    # gateway's bridge for the same WhatsApp session (440 "replaced" logouts).
+    # Only treat it as stray when the gateway is not already connected --
+    # otherwise the owner is the gateway's own healthy bridge.
+    port = configured_bridge_port()
+    owner_pid, owner_cmd = bridge_port_owner(port)
+    gw_state, _gw_error = whatsapp_gateway_state()
+    if owner_pid and "bridge.js" in owner_cmd and "whatsapp-bridge" in owner_cmd \
+            and gw_state != "connected":
+        print("[!] Port %d is held by a bridge process (pid %d) while the gateway "
+              "reports WhatsApp: %s" % (port, owner_pid, gw_state or "unknown"))
+        if restart:
+            print("  Stopping it so the gateway can own the session after restart...")
+            subprocess.run(["taskkill", "/PID", str(owner_pid), "/F"],
+                           capture_output=True, text=True, timeout=30)
+    sess_dir = os.path.join(HERMES_HOME, "whatsapp", "session")
+    if gw_state != "connected" and session_logged_out(sess_dir):
+        print("[!] Logged-out session marker found under %s" % sess_dir)
+        print("  fix-whatsapp does not re-pair: run `hermes whatsapp` and pair from the phone.")
 
     try:
         _, _, with_hermes_node_path = _load_pm_modules()
         env = with_hermes_node_path()
     except Exception as exc:
-        print("✗ Could not compose the Hermes Node environment: %s" % exc)
+        print("[X] Could not compose the Hermes Node environment: %s" % exc)
         return False
+
+    # The mirror inherits read-only bits from the WindowsApps install tree;
+    # npm cannot rewrite a read-only package-lock.json ("Access is denied.").
+    # Clear them first so the install -- Baileys peer deps included -- can run.
+    cleared = clear_readonly_tree(bridge_dir)
+    if cleared:
+        print("[OK] Cleared read-only bits on %d file(s) in the bridge tree" % cleared)
 
     print("\nInstalling bridge dependencies...")
     try:
@@ -496,34 +634,76 @@ def fix_whatsapp(restart=False, interactive=True):
             env=env, encoding="utf-8", errors="replace",
         )
     except subprocess.TimeoutExpired:
-        print("✗ npm install timed out after %ds" % WHATSAPP_NPM_TIMEOUT)
+        print("[X] npm install timed out after %ds" % WHATSAPP_NPM_TIMEOUT)
         return False
     except (OSError, subprocess.SubprocessError) as exc:
-        print("✗ npm install could not run: %s" % exc)
+        print("[X] npm install could not run: %s" % exc)
         return False
     output = _tail((result.stderr or "") + "\n" + (result.stdout or ""))
     if output.strip():
         print(output)
     if result.returncode != 0:
-        print("✗ npm install failed with code %d" % result.returncode)
-        print("  Helper doc: " + WHATSAPP_HELPER_DOC)
-        return False
-    print("✓ npm install completed")
+        # A read-only mirror (Microsoft Store payload copied to HERMES_HOME) cannot
+        # rewrite package.json/package-lock.json, so npm install dies with EACCES even
+        # when node_modules is already fully installed. That is NOT a broken bridge:
+        # if every dependency already imports, accept it and just fix the stamp so the
+        # adapter stops re-running npm install on every gateway start.
+        _, _, with_hermes_node_path = _load_pm_modules()
+        deps_ok = os.path.isdir(os.path.join(bridge_dir, "node_modules")) and \
+            verify_bridge_deps(bridge_dir, with_hermes_node_path(), check_peers=False)
+        if deps_ok:
+            print("[!] npm install failed with code %d, but node_modules already satisfies "
+                  "package.json (read-only bridge copy) -- keeping the existing install"
+                  % result.returncode)
+            print("  Fixing the dependency stamp so the gateway skips npm install.")
+        else:
+            print("[X] npm install failed with code %d" % result.returncode)
+            print("  Helper doc: " + WHATSAPP_HELPER_DOC)
+            return False
+    else:
+        print("[OK] npm install completed")
 
     try:
         stamp = package_json_hash(bridge_dir)
         os.makedirs(os.path.dirname(stamp_path(bridge_dir)), exist_ok=True)
         with open(stamp_path(bridge_dir), "w", encoding="utf-8") as fh:
             fh.write(stamp)
-        print("✓ Dependency stamp written: " + stamp)
+        if read_stamp(bridge_dir) == stamp:
+            print("[OK] Dependency stamp written and verified: " + stamp)
+        else:
+            print("[X] Dependency stamp did not verify after writing (have %s, want %s)"
+                  % (read_stamp(bridge_dir) or "missing", stamp))
+            print("  The adapter will re-run npm install on the next gateway start.")
+            return False
     except OSError as exc:
-        print("! Could not write dependency stamp: %s" % exc)
+        print("[X] Could not write dependency stamp: %s" % exc)
+        return False
 
     print("\nVerifying bridge modules...")
-    if verify_bridge_deps(bridge_dir, env):
-        print("✓ All declared bridge dependencies import")
-    else:
-        print("✗ Some bridge dependencies failed to import (see above)")
+    if not verify_bridge_deps(bridge_dir, env, check_peers=False):
+        print("[X] Some declared bridge dependencies failed to import (see above)")
+        return False
+    print("[OK] All declared bridge dependencies import")
+    if not verify_bridge_deps(bridge_dir, env, check_peers=True):
+        print("[!] A peer dependency is missing (link-preview-js): WhatsApp will "
+              "connect, but link previews fail. The read-only clear above should "
+              "have let npm install it; if this persists, check network/registry.")
+
+    # Keep the other bridge tree's stamp in sync too: a stale stamp there is
+    # how a future tree switch re-breaks WhatsApp (see whatsapp_bridge_dir).
+    for other in (os.path.join(HERMES_HOME, "scripts", "whatsapp-bridge"),
+                  os.path.join(HERMES_HOME, "hermes-agent", "scripts", "whatsapp-bridge")):
+        if os.path.abspath(other) == os.path.abspath(bridge_dir):
+            continue
+        if os.path.isdir(os.path.join(other, "node_modules")):
+            try:
+                want = package_json_hash(other)
+                if read_stamp(other) != want:
+                    with open(stamp_path(other), "w", encoding="utf-8") as fh:
+                        fh.write(want)
+                    print("[OK] Synced dependency stamp in %s" % other)
+            except OSError as exc:
+                print("! Could not sync stamp in %s: %s" % (other, exc))
 
     if restart:
         return restart_gateway_for_whatsapp(assume_yes=True)
@@ -653,8 +833,8 @@ def run_dashboard_command():
     """Launch the Hermes dashboard and show the access URL."""
     print("\n-- Run Hermes Dashboard --")
     print("Launching: hermes dashboard --host 0.0.0.0")
-    print("\n📱 Dashboard URL: http://127.0.0.1:9119/")
-    print("🔐 Sign-in required: use your Hermes dashboard username & password")
+    print("\nDashboard URL: http://127.0.0.1:9119/")
+    print("Sign-in required: use your Hermes dashboard username & password")
     print("   (the dashboard uses basic auth — see config.yaml dashboard.basic_auth)")
     try:
         subprocess.run(["hermes", "dashboard", "--host", "0.0.0.0"], check=True)
@@ -693,782 +873,896 @@ def restart_desktop_app():
     input("\nPress Enter to return to menu...")
 
 
-# --- maintenance / diagnostics -------------------------------------------------
-MAINTENANCE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance")
-SNAPSHOT_SCRIPT = os.path.join(MAINTENANCE_DIR, "health_snapshot.py")
-STALL_SCRIPT = os.path.join(MAINTENANCE_DIR, "stall_report.py")
-MAINTENANCE_SCRIPT = os.path.join(MAINTENANCE_DIR, "hermes_maintenance.ps1")
-UPDATE_DOCTOR_SCRIPT = os.path.join(MAINTENANCE_DIR, "update_doctor.py")
-DISK_SCRIPT = os.path.join(MAINTENANCE_DIR, "disk_report.py")
+def gateway_restart_hard(assume_yes=True, detach=True):
+    """Truly restart the gateway: kill ALL gateway processes across all
+    profiles (so every in-memory config/session is dropped), interrupt live
+    sessions, then restart detached and verify the API port comes back.
 
-
-def run_health_snapshot(pause=True):
-    """Read-only store/log snapshot: the number-first replacement for hand probing."""
-    print("\n-- Hermes health snapshot (read-only, ~10s) --")
-    if not os.path.exists(SNAPSHOT_SCRIPT):
-        print("Missing: %s" % SNAPSHOT_SCRIPT)
-        if pause:
-            input("\nPress Enter to return to menu...")
-        return 1
-    try:
-        rc = subprocess.run(
-            [sys.executable, SNAPSHOT_SCRIPT, "--scratch-seconds", "10"]).returncode
-    except OSError as exc:
-        print("Error: %s" % exc)
-        rc = 1
-    if pause:
-        input("\nPress Enter to return to menu...")
-    return rc
-
-
-def run_stall_report(minutes=180, pause=True):
-    """Why a chat hung: writer-mutex holders, read-pool ceiling, config in one view.
-
-    Read-only. Answers the question the logs only hint at: a reader that cannot
-    get one of the pool's connections takes the writer mutex instead, so its read
-    blocks every write until it finishes.
+    This is the controlled equivalent of `taskkill /F /IM Hermes.exe`, with
+    a guaranteed clean config reload on the next spawn.
     """
-    print("\n-- Hermes stall report (read-only) --")
-    if not os.path.exists(STALL_SCRIPT):
-        print("Missing: %s" % STALL_SCRIPT)
-        if pause:
-            input("\nPress Enter to return to menu...")
-        return 1
+    print("\n-- Restart Hermes Gateway (force: kill all + interrupt sessions) --")
+    action = ["gateway", "restart", "--all"]
+    if assume_yes:
+        action.append("-y")
+    if detach:
+        action.append("--detach")
+    cmd_parts = gateway_cmd_parts(action)
+    print("Launching (detached): " + " ".join(cmd_parts))
+    for p in check_port_conflicts():
+        print("WARNING: " + p)
+    log_path = os.path.join(HERMES_HOME, "logs", "menu-gateway.log")
     try:
-        rc = subprocess.run(
-            [sys.executable, STALL_SCRIPT, "--minutes", str(minutes)]).returncode
-    except OSError as exc:
-        print("Error: %s" % exc)
-        rc = 1
-    if pause:
-        input("\nPress Enter to return to menu...")
-    return rc
-
-
-def run_update_doctor(fix=False, assume_yes=False, relaunch=True, pause=True):
-    """Diagnose a stuck/owed `hermes update`; --fix performs the recovery.
-
-    Read-only by default. The report names the last hand-off stage, whether a
-    completion child is running, its py-spy stack, and whether the step is the
-    post-update ACL walk (upstream #143124). --fix kills the stuck tail, parks
-    the marker, finishes the tail with that step skipped for one run, relaunches.
-    """
-    print("\n-- Hermes update doctor%s --" % (" (fix)" if fix else " (read-only)"), flush=True)
-    if not os.path.exists(UPDATE_DOCTOR_SCRIPT):
-        print("Missing: %s" % UPDATE_DOCTOR_SCRIPT)
-        if pause:
-            input("\nPress Enter to return to menu...")
-        return 1
-    argv = [sys.executable, UPDATE_DOCTOR_SCRIPT]
-    if fix:
-        argv.append("--fix")
-        if assume_yes:
-            argv.append("--yes")
-        if not relaunch:
-            argv.append("--no-relaunch")
-    try:
-        rc = subprocess.run(argv).returncode
-    except OSError as exc:
-        print("Error: %s" % exc)
-        rc = 1
-    if pause:
-        input("\nPress Enter to return to menu...")
-    return rc
-
-
-def run_disk_report(extra_args=None, pause=True):
-    """Bounded size report for HERMES_HOME plus the two safe prunes.
-
-    Never deletes anything unless the forwarded flags include --apply with
-    --prune-scratch or --pm-gc.
-    """
-    print("\n-- Hermes disk report --", flush=True)
-    if not os.path.exists(DISK_SCRIPT):
-        print("Missing: %s" % DISK_SCRIPT)
-        if pause:
-            input("\nPress Enter to return to menu...")
-        return 1
-    argv = [sys.executable, DISK_SCRIPT] + list(extra_args or [])
-    try:
-        rc = subprocess.run(argv).returncode
-    except OSError as exc:
-        print("Error: %s" % exc)
-        rc = 1
-    if pause:
-        input("\nPress Enter to return to menu...")
-    return rc
-
-
-def disk_menu():
-    answer = input("Prune old cache/scratch clones? [y/N]: ").strip().lower()
-    if answer not in ("y", "yes"):
-        run_disk_report(pause=True)
-        return
-    days = input("Keep scratch untouched for how many days? [7]: ").strip() or "7"
-    run_disk_report(["--prune-scratch", days], pause=True)
-    confirm = input("Delete the entries listed above? [y/N]: ").strip().lower()
-    if confirm in ("y", "yes"):
-        run_disk_report(["--prune-scratch", days, "--apply"], pause=True)
-    else:
-        input("\nNothing deleted. Press Enter to return to menu...")
-
-
-def run_maintenance(stop_gateway=False, purge_days=0, dry_run=False, interactive=True):
-    """Archive old machine sessions, optionally prune, optimize, then snapshot.
-
-    Nothing is deleted unless *purge_days* > 0, and even then only archived
-    cron/subagent/kanban rows.
-    """
-    if interactive:
-        print("\n-- Hermes maintenance --")
-        print("Archives: cron/subagent > 2d, kanban > 3d, everything else > 7d.")
-        print("Archive is reversible: rows stay in state.db, sessions leave the open list.")
-        answer = input("Stop the gateway so optimize can run (VACUUM)? [y/N]: ").strip().lower()
-        stop_gateway = answer in ("y", "yes")
-    if not os.path.exists(MAINTENANCE_SCRIPT):
-        print("Missing: %s" % MAINTENANCE_SCRIPT)
-        return 1
-    argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", MAINTENANCE_SCRIPT]
-    if stop_gateway:
-        argv.append("-StopGateway")
-    if purge_days:
-        argv += ["-PurgeDays", str(int(purge_days))]
-    if dry_run:
-        argv.append("-DryRun")
-    print("\nRunning: %s" % " ".join(argv))
-    try:
-        rc = subprocess.run(argv).returncode
-    except OSError as exc:
-        print("Error: %s" % exc)
-        return 1
-    print("\nLog: %s" % os.path.join(HERMES_HOME, "maintenance", "maintenance.log"))
-    return rc
-
-
-def maintenance_menu():
-    run_maintenance(interactive=True)
-    input("\nPress Enter to return to menu...")
-
-
-# --- archive / history / restore -----------------------------------------------
-HISTORY_FILE = os.path.join(HERMES_HOME, "maintenance", "history.jsonl")
-EXPORT_ROOT = os.path.join(HERMES_HOME, "maintenance", "exports")
-BACKUP_ROOT = os.path.join(HERMES_HOME, "backups")
-STATE_DB = os.path.join(HERMES_HOME, "state.db")
-
-
-def record_history(action, **fields):
-    """Append one JSON line so an agent can read what happened and where the data is."""
-    try:
-        os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
-        entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "action": action}
-        entry.update(fields)
-        with open(HISTORY_FILE, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError as exc:
-        print("warning: could not write history: %s" % exc)
-
-
-def _archived_count():
-    try:
-        con = sqlite3.connect("file:%s?mode=ro" % STATE_DB.replace("\\", "/"),
-                              uri=True, timeout=10)
-        try:
-            return con.execute(
-                "SELECT count(*) FROM sessions WHERE COALESCE(archived,0) <> 0").fetchone()[0]
-        finally:
-            con.close()
-    except (sqlite3.Error, OSError):
-        return None
-
-
-def archive_sessions(days, dry_run=False, sources=None, pause=True):
-    """Archive sessions older than *days* (per source first, then the rest).
-
-    Hermes' ``sessions archive`` drops rows out of the open list without deleting
-    them; there is no unarchive command in the CLI, so ``hermesm restore`` flips the
-    flag back. Every run is recorded in maintenance/history.jsonl.
-    """
-    before = _archived_count()
-    runs = []
-    for source in (sources or []):
-        # Machine runs rarely record an end, so they stay "open" forever; include-open
-        # only ever applies to an explicit source list, never to the human sweep.
-        runs.append((["sessions", "archive", "--source", source,
-                      "--older-than", "%dd" % days, "--include-open", "--yes"], source))
-    if not sources:
-        runs.append((["sessions", "archive", "--older-than", "%dd" % days, "--yes"], None))
-    if dry_run:
-        runs = [([a for a in argv if a != "--yes"] + ["--dry-run"], src)
-                for argv, src in runs]
-    print("\n-- archive sessions older than %d day(s)%s --"
-          % (days, " (DRY RUN)" if dry_run else ""))
-    for argv, _source in runs:
-        print("\n$ hermes %s" % " ".join(argv))
-        try:
-            proc = subprocess.run(["hermes"] + argv, capture_output=True, text=True,
-                                  timeout=1800)
-        except (OSError, subprocess.SubprocessError) as exc:
-            print("  error: %s" % exc)
-            if pause:
-                input("\nPress Enter to return to menu...")
-            return 1
-        lines = [l for l in (proc.stdout or "").strip().splitlines() if l.strip()]
-        for line in lines[-2:]:
-            print("  " + line)
-        if proc.returncode != 0:
-            print("  exit=%d" % proc.returncode)
-    after = _archived_count()
-    delta = None if (before is None or after is None) else after - before
-    record_history("archive", days=days, sources=list(sources or []), dry_run=dry_run,
-                   archived_before=before, archived_after=after, newly_archived=delta)
-    print("\narchived total: %s -> %s (newly archived: %s)"
-          % (before, after, delta))
-    if dry_run:
-        print("dry run: nothing changed")
-    if pause:
-        input("\nPress Enter to return to menu...")
-    return 0
-
-
-def _dir_stats(path):
-    total = files = 0
-    for root, _dirs, names in os.walk(path):
-        for name in names:
-            try:
-                total += os.path.getsize(os.path.join(root, name))
-                files += 1
-            except OSError:
-                continue
-    return total, files
-
-
-def history_report(pause=True):
-    """Where the archives are, what was archived when, and how to restore."""
-    print("\n" + "=" * 64)
-    print("  Archive history, backups and restore")
-    print("=" * 64)
-    print("  Hermes home : %s" % HERMES_HOME)
-    print("  Store       : %s" % STATE_DB)
-    print("  History log : %s" % HISTORY_FILE)
-    entries = []
-    if os.path.exists(HISTORY_FILE):
-        with open(HISTORY_FILE, encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    entries.append(json.loads(line))
-                except ValueError:
-                    continue
-    print("\n-- archive actions (oldest first) --")
-    if not entries:
-        print("  (none recorded yet)")
-    for entry in entries[-12:]:
-        print("  %s  %-8s days=%s sources=%s newly_archived=%s%s" % (
-            entry.get("at", "?"), entry.get("action", "?"), entry.get("days", "-"),
-            ",".join(entry.get("sources") or []) or "all",
-            entry.get("newly_archived", "-"),
-            "  (dry run)" if entry.get("dry_run") else ""))
-    print("\n-- export / backup directories --")
-    found = False
-    for root in (EXPORT_ROOT, BACKUP_ROOT):
-        if not os.path.isdir(root):
-            continue
-        for name in sorted(os.listdir(root)):
-            path = os.path.join(root, name)
-            if not os.path.isdir(path):
-                continue
-            found = True
-            size, files = _dir_stats(path)
-            extra = ""
-            manifest = os.path.join(path, "manifest.json")
-            if os.path.exists(manifest):
-                try:
-                    with open(manifest, encoding="utf-8") as fh:
-                        data = json.load(fh)
-                    extra = "  sessions=%s failures=%s" % (
-                        data.get("sessions"), data.get("failures"))
-                except ValueError:
-                    extra = "  (manifest unreadable)"
-            print("  %s  %.1f MB  %d files%s" % (path, size / 1048576.0, files, extra))
-    if not found:
-        print("  (none yet — run: hermesm maintenance, or")
-        print("   python maintenance/export_archived_sessions.py --days 2)")
-    print("\n-- how to restore --")
-    print("  Archived sessions are hidden, not deleted. The Hermes CLI has no unarchive")
-    print("  command (`sessions archive --help` offers no undo, `sessions list` has no")
-    print("  --include-archived), so restore one session by clearing the flag:")
-    print("      hermesm restore <session-id>")
-    print("  which sets sessions.archived=0 and auto_archived=0 in state.db.")
-    print("  A purged session is recoverable from its export: every message row is in")
-    print("  maintenance/exports/<stamp>/<source>/<id>.jsonl.gz, with per-session counts")
-    print("  and sha256 in manifest.json. `hermes sessions import` only accepts")
-    print("  Claude/Codex JSONL, so replay those rows into state.db (column set is in")
-    print("  export_archived_sessions.py).")
-    if pause:
-        input("\nPress Enter to return to menu...")
-    return 0
-
-
-def restore_session(session_id, pause=True):
-    """Clear archived/auto_archived for one session so it reappears in the list."""
-    print("\n-- restore %s --" % session_id)
-    try:
-        con = sqlite3.connect(STATE_DB, timeout=20)
-        con.execute("PRAGMA busy_timeout=15000")
-        row = con.execute(
-            "SELECT COALESCE(archived,0), COALESCE(auto_archived,0), COALESCE(title,'')"
-            " FROM sessions WHERE id = ?", (session_id,)).fetchone()
-        if row is None:
-            con.close()
-            print("no such session id")
-            if pause:
-                input("\nPress Enter to return to menu...")
-            return 1
-        print("  before: archived=%s auto_archived=%s title=%r" % row)
-        con.execute("UPDATE sessions SET archived = 0, auto_archived = 0 WHERE id = ?",
-                    (session_id,))
-        con.commit()
-        after = con.execute(
-            "SELECT COALESCE(archived,0) FROM sessions WHERE id = ?",
-            (session_id,)).fetchone()[0]
-        con.close()
-        print("  after : archived=%s — it should appear in `hermes sessions list`" % after)
-        record_history("restore", session_id=session_id, archived_after=after)
-    except sqlite3.Error as exc:
-        print("  error: %s (is the gateway holding the store? try again)" % exc)
-        if pause:
-            input("\nPress Enter to return to menu...")
-        return 1
-    if pause:
-        input("\nPress Enter to return to menu...")
-    return 0
-
-
-def _session_row(session_id):
-    con = sqlite3.connect("file:%s?mode=ro" % STATE_DB.replace("\\", "/"),
-                          uri=True, timeout=10)
-    try:
-        con.row_factory = sqlite3.Row
-        return con.execute(
-            "SELECT id, title, started_at, source, cwd FROM sessions WHERE id = ?",
-            (session_id,)).fetchone()
-    finally:
-        con.close()
-
-
-def build_digest(session_id, tail=20, max_chars=6000):
-    """Head + tail digest of a session, sized to fit comfortably in a new session."""
-    row = _session_row(session_id)
-    if row is None:
-        return None, None
-    con = sqlite3.connect("file:%s?mode=ro" % STATE_DB.replace("\\", "/"),
-                          uri=True, timeout=15)
-    try:
-        con.row_factory = sqlite3.Row
-        first = con.execute(
-            "SELECT content FROM messages WHERE session_id = ? AND role = 'user'"
-            " ORDER BY rowid LIMIT 1", (session_id,)).fetchone()
-        total = con.execute(
-            "SELECT count(*) FROM messages WHERE session_id = ?", (session_id,)).fetchone()[0]
-        rows = con.execute(
-            "SELECT role, content FROM messages WHERE session_id = ?"
-            " AND role IN ('user','assistant') AND COALESCE(content,'') <> ''"
-            " ORDER BY rowid DESC LIMIT ?", (session_id, tail * 2)).fetchall()
-    finally:
-        con.close()
-    started = time.strftime("%Y-%m-%d", time.localtime(row["started_at"] or 0))
-    parts = [
-        "[Continued conversation: %r, started %s, %d messages in the original.]"
-        % (row["title"] or session_id, started, total),
-        "",
-        "Opening request:",
-        (first["content"] if first else "(none)").strip()[:800],
-        "",
-        "Most recent exchange (oldest first):",
-    ]
-    for item in reversed(rows):
-        who = "User" if item["role"] == "user" else "Assistant"
-        parts.append("%s: %s" % (who, " ".join((item["content"] or "").split())[:400]))
-    digest = "\n".join(parts)
-    if len(digest) > max_chars:
-        digest = digest[:max_chars] + "\n[...truncated digest...]"
-    return digest, row
-
-
-def split_session(session_id, tail=20, pause=True):
-    """Seed a fresh, small session with a digest, then archive the oversized one.
-
-    Hermes can only summarise a session while a turn runs in it, and `--resume` is
-    rejected by this build's gateway (invalid_params), so the continuation is created
-    by opening a new session whose first message carries the digest. The original is
-    archived (hidden, not deleted) and can be brought back with `hermesm restore`.
-    """
-    print("\n-- split %s --" % session_id)
-    digest, row = build_digest(session_id, tail=tail)
-    if digest is None:
-        print("  no such session")
-        if pause:
-            input("\nPress Enter to return to menu...")
-        return 1
-    print("  digest: %d chars from %r" % (len(digest), row["title"]))
-    prompt = digest + ("\n\nAcknowledge this handoff in one short line and wait for my "
-                       "next instruction. Do not call any tools.")
-    print("  creating continuation session ...")
-    # Sessions are workspace-scoped, so seed the continuation from the original's cwd;
-    # otherwise it lands in whatever workspace this menu was launched from.
-    cwd = row["cwd"] if "cwd" in row.keys() else None
-    argv = ["hermes", "-z", prompt] + (["--in", cwd] if cwd and os.path.isdir(cwd) else [])
-    print("  workspace: %s" % (cwd or "(menu cwd)"))
-    try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+        code, log_path = run_gateway_detached(cmd_parts, log_path, timeout=120)
     except (OSError, subprocess.SubprocessError) as exc:
-        print("  error: %s" % exc)
-        if pause:
-            input("\nPress Enter to return to menu...")
-        return 1
-    reply = " ".join((proc.stdout or "").split())[:160]
-    print("  reply: %s" % (reply or "(none)"))
-    if proc.returncode != 0:
-        print("  hermes exited %d — nothing archived" % proc.returncode)
-        if pause:
-            input("\nPress Enter to return to menu...")
-        return 1
-    con = sqlite3.connect("file:%s?mode=ro" % STATE_DB.replace("\\", "/"),
-                          uri=True, timeout=10)
+        print("Restart failed to run: %s" % exc)
+        return False
+    print("Command finished with exit code %s" % code)
     try:
-        new_id = con.execute(
-            "SELECT id FROM sessions WHERE id <> ? ORDER BY started_at DESC LIMIT 1",
-            (session_id,)).fetchone()[0]
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            tail = [ln.rstrip("\n") for ln in fh.readlines()[-25:]]
+        if tail:
+            print("-- output (tail) --")
+            for ln in tail:
+                # The captured log is UTF-8; a legacy cp1252 console raised
+                # UnicodeEncodeError on a glyph inside it and aborted the restart
+                # routine before its verification steps ran. Never let that happen.
+                try:
+                    print(ln)
+                except UnicodeEncodeError:
+                    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+                    print(ln.encode(enc, "replace").decode(enc, "replace"))
+            print("-- full log: %s --" % log_path)
+    except OSError:
+        pass
+    print("\n-- Post-restart verification --")
+    ok = True
+    if wait_for_port_listening(API_PORT, timeout=60):
+        print("[OK] API server listening on http://127.0.0.1:%d" % API_PORT)
+    else:
+        print("[X] API server NOT listening on http://127.0.0.1:%d after 60s" % API_PORT)
+        ok = False
+
+    # WhatsApp bridge: poll for actual /health=connected (spawn+connect takes ~40s),
+    # not just the TCP port — a single instant probe is a false negative.
+    wa_port = configured_bridge_port()
+    try:
+        import urllib.request
+        tok = ""
+        tok_path = os.path.join(HERMES_HOME, "whatsapp", "session", ".bridge-token")
+        if os.path.exists(tok_path):
+            tok = open(tok_path, encoding="utf-8").read().strip()
+        wa_ok = False
+        started = time.time()
+        deadline = started + 300
+        last_note = 0
+        # Spawn + connect routinely takes 2-3 minutes after a dependency reinstall
+        # (npm install, then the Baileys handshake). A 90s window reports a false
+        # negative while the bridge is still starting.
+        while time.time() < deadline:
+            try:
+                if tok:
+                    req = urllib.request.Request("http://127.0.0.1:%d/health" % wa_port,
+                                                 headers={"Authorization": "Bearer " + tok})
+                    h = json.loads(urllib.request.urlopen(req, timeout=5).read())
+                    if h.get("status") == "connected":
+                        wa_ok = True
+                        break
+                else:
+                    if port_is_listening(wa_port):
+                        wa_ok = True
+                        break
+            except Exception:
+                pass
+            elapsed = int(time.time() - started)
+            if elapsed - last_note >= 30:
+                last_note = elapsed
+                print("  ... whatsapp bridge not connected yet (%ds elapsed, waiting up to 300s)" % elapsed)
+            time.sleep(5)
+        elapsed = int(time.time() - started)
+        if wa_ok:
+            print("[OK] WhatsApp bridge connected on 127.0.0.1:%d (%ds)" % (wa_port, elapsed))
+        else:
+            print("\u2717 WhatsApp bridge still not connected on 127.0.0.1:%d after %ds" % (wa_port, elapsed))
+            blog = os.path.join(HERMES_HOME, "whatsapp", "bridge.log")
+            tail = []
+            try:
+                with open(blog, encoding="utf-8", errors="replace") as fh:
+                    tail = [ln.rstrip() for ln in fh.readlines()[-8:]]
+            except OSError:
+                pass
+            if tail:
+                print("  bridge.log tail:")
+                for ln in tail:
+                    print("   ", ln[:160])
+                if any(("npm" in ln.lower()) or ("Cannot find package" in ln) for ln in tail):
+                    print("  hint: dependency problem -- run menu option [8] Fix WhatsApp bridge, then restart")
+            ok = False
+    except Exception as e:
+        print("WhatsApp bridge verification error: %s" % e)
+    return ok
+
+
+def whatsapp_diagnose(repair=False):
+    """Diagnose the WhatsApp bridge: which bridge copy is used, script hash
+    parity, session creds integrity, and bridge /health. With repair=True,
+    sync bridge.js from the agent checkout when it differs and restore creds.json
+    from the newest valid copy when it is corrupt/non-parseable.
+    """
+    import hashlib, json as _json
+    print("\n-- WhatsApp bridge diagnose --")
+    agent_bridge = os.path.join(hermes_agent_dir(), "scripts", "whatsapp-bridge", "bridge.js")
+    legacy_bridge = os.path.join(HERMES_HOME, "scripts", "whatsapp-bridge", "bridge.js")
+    agent_dir = os.path.dirname(agent_bridge)
+    legacy_dir = os.path.dirname(legacy_bridge)
+    problems = []
+
+    def sha(p):
+        try:
+            return hashlib.sha256(open(p, "rb").read()).hexdigest()[:16]
+        except OSError:
+            return None
+
+    a_h = sha(agent_bridge)
+    l_h = sha(legacy_bridge)
+    print("agent bridge.js  : %s (%s B)" % (a_h, os.path.getsize(agent_bridge) if os.path.exists(agent_bridge) else "missing"))
+    print("legacy bridge.js : %s (%s B)" % (l_h, os.path.getsize(legacy_bridge) if os.path.exists(legacy_bridge) else "missing"))
+    if a_h and l_h and a_h != l_h:
+        print("[!] bridge.js copies DIFFER (legacy is what the adapter usually spawns)")
+        problems.append("bridge_copy_mismatch")
+    elif not l_h:
+        print("[!] legacy bridge.js missing")
+        problems.append("legacy_bridge_missing")
+
+    if repair and a_h and l_h and a_h != l_h:
+        import shutil
+        bak = legacy_bridge + ".bak-diagnose"
+        if not os.path.exists(bak):
+            shutil.copy2(legacy_bridge, bak)
+            print("backup legacy bridge.js -> %s" % bak)
+        shutil.copy2(agent_bridge, legacy_bridge)
+        print("[OK] synced legacy bridge.js from agent copy")
+        l_h = sha(legacy_bridge)
+
+    # dependency stamp: the adapter re-runs npm install whenever the stamp is not
+    # the FIRST 16 hex chars of package.json. An older repair wrote the full 64-char
+    # SHA256 here, which never compares equal -- so every gateway start tried to
+    # npm install in the read-only mirror, failed with EACCES, and parked WhatsApp
+    # with whatsapp_npm_install_failed while this diagnose still said "no issues".
+    for label, d in (("agent", agent_dir), ("legacy", legacy_dir)):
+        if not os.path.isdir(d):
+            continue
+        want = package_json_hash(d)
+        have = read_stamp(d)
+        print("%s dep stamp : %s (want %s)" % (label, have or "missing", want))
+        if have != want:
+            problems.append("%s_stamp_mismatch" % label)
+            if repair and os.path.isdir(os.path.join(d, "node_modules")):
+                try:
+                    with open(stamp_path(d), "w", encoding="utf-8") as fh:
+                        fh.write(want)
+                    print("  [OK] rewrote %s dependency stamp" % label)
+                except OSError as exc:
+                    print("  [X] could not rewrite %s stamp: %s" % (label, exc))
+
+    # read-only mirror: npm cannot rewrite read-only files, so the next
+    # package.json change re-breaks the bridge even with a correct stamp.
+    # link-preview-js is a Baileys *peer* dep (undeclared in package.json):
+    # the bridge connects without it, but link previews fail.
+    for label, d in (("agent", agent_dir), ("legacy", legacy_dir)):
+        lock = os.path.join(d, "package-lock.json")
+        if os.path.isfile(lock) and not os.access(lock, os.W_OK):
+            print("%s mirror is READ-ONLY (package-lock.json not writable)" % label)
+            problems.append("%s_readonly" % label)
+        nm = os.path.join(d, "node_modules")
+        if os.path.isdir(os.path.join(nm, "@whiskeysockets", "baileys")) \
+                and not os.path.isdir(os.path.join(nm, "link-preview-js")):
+            print("%s tree missing link-preview-js (Baileys peer dep)" % label)
+            problems.append("%s_peer_missing" % label)
+
+    # Logged-out marker: a *stale* marker (e.g. session.logged-out-backup left
+    # from a previous logout beside a re-paired session) must not be reported
+    # as a live fault. Capture it here; only flag it as a problem below when
+    # creds/health corroborate an actually logged-out session.
+    _logged_out_marker = session_logged_out(os.path.join(HERMES_HOME, "whatsapp", "session"))
+    if _logged_out_marker:
+        print("logged-out marker present under whatsapp/session (checked against creds/health below)")
+
+    # who holds the bridge port? Report the owner; a stray bridge.js process
+    # holding it while the gateway is parked fights for the same session.
+    _port = configured_bridge_port()
+    _pid, _cmd = bridge_port_owner(_port)
+    if _pid:
+        print("bridge port %d held by pid %d%s" % (_port, _pid,
+              (" (%s)" % _cmd[:120]) if _cmd else ""))
+    else:
+        print("bridge port %d: nothing listening" % _port)
+
+    # gateway state: a parked platform is the actual user-visible outage, and it
+    # stays parked until the gateway restarts even after the stamp is repaired.
+    state, error = whatsapp_gateway_state()
+    print("gateway whatsapp : %s%s" % (state or "unknown", " (%s)" % error if error else ""))
+    if error:
+        problems.append(error)
+
+    if state != "connected" and _pid and "bridge.js" in _cmd \
+            and "whatsapp-bridge" in _cmd:
+        print("[!] gateway reports %s but a bridge.js process holds :%d -- likely a "
+              "stray/manual bridge; stop pid %d and restart the gateway"
+              % (state or "unknown", _port, _pid))
+        problems.append("stray_bridge_holds_port")
+
+    # session creds
+    sess = os.path.join(HERMES_HOME, "whatsapp", "session")
+    creds = os.path.join(sess, "creds.json")
+    creds_ok = False
+    if os.path.exists(creds):
+        try:
+            c = _json.load(open(creds, encoding="utf-8"))
+            creds_ok = bool(c.get("me")) and bool(c.get("noiseKey"))
+        except Exception:
+            creds_ok = False
+    print("session creds.json : %s (%s B)" % ("VALID" if creds_ok else "CORRUPT/MISSING",
+                                               os.path.getsize(creds) if os.path.exists(creds) else 0))
+    if not creds_ok:
+        problems.append("creds_corrupt")
+        if repair:
+            # restore from newest valid copy
+            import shutil
+            cands = []
+            for root, dirs, files in os.walk(HERMES_HOME):
+                if "node_modules" in root or "website" in root:
+                    dirs[:] = [d for d in dirs if d not in ("node_modules", "website", "__pycache__")]
+                    continue
+                for f in files:
+                    if f == "creds.json":
+                        fp = os.path.join(root, f)
+                        if fp == creds:
+                            continue
+                        try:
+                            c = _json.load(open(fp, encoding="utf-8"))
+                            if c.get("me") and c.get("noiseKey"):
+                                cands.append((os.path.getmtime(fp), fp))
+                        except Exception:
+                            pass
+            if cands:
+                cands.sort(reverse=True)
+                best = cands[0][1]
+                shutil.copy2(creds, creds + ".corrupt-bak")
+                shutil.copy2(best, creds)
+                print("[OK] restored creds.json from %s" % best)
+                creds_ok = True
+            else:
+                print("[X] no valid creds.json copy found — re-pairing required (QR)")
+
+    # bridge health
+    tok_path = os.path.join(sess, ".bridge-token")
+    tok = open(tok_path, encoding="utf-8").read().strip() if os.path.exists(tok_path) else ""
+    healthy = None
+    if tok:
+        import urllib.request
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/health" % configured_bridge_port(),
+                                         headers={"Authorization": "Bearer " + tok})
+            h = _json.loads(urllib.request.urlopen(req, timeout=6).read())
+            healthy = h.get("status")
+            print("bridge /health : %s (scriptHash %s, uptime %ss)" % (
+                healthy, h.get("scriptHash"), round(h.get("uptime", 0))))
+        except Exception as e:
+            if health_failure_kind(e) == "auth401":
+                # Bridge is UP but rejected our token: foreign/stale-token
+                # bridge holds the port (e.g. a keepalive respawn predating
+                # a .bridge-token rotation). Creds may be perfectly valid --
+                # this is NOT a logout and must not trigger re-pair advice.
+                print("bridge /health : UNAUTHORIZED (401) -- a bridge is up on :%d "
+                      "but rejects our token; check the port owner above" % _port)
+                problems.append("bridge_auth_mismatch")
+            else:
+                print("bridge /health : unreachable (%s)" % e)
+                problems.append("bridge_down")
+    else:
+        print("bridge /health : no token (bridge not started yet)")
+
+    if logged_out_corroborated(_logged_out_marker, creds_ok, healthy):
+        print("session appears LOGGED OUT (marker + creds/health) -- "
+              "re-pair with `hermes whatsapp` (QR/passkey from the phone)")
+        problems.append("session_logged_out")
+
+    if not problems:
+        print("\n[OK] no issues found")
+        return True
+    print("\nIssues: %s" % ", ".join(problems))
+    if any(p.endswith("_stamp_mismatch") for p in problems) or error:
+        print("A stamp/state fault keeps WhatsApp parked until a gateway restart:")
+        print("  hermesm gateway restart --force")
+    if repair and "bridge_down" not in problems:
+        print("repair applied; restart the gateway to unpark the platform")
+    return not problems or repair
+
+DEAD_RECEIPT_REASONS = ("startup_orphan_reap", "ws_orphan_reap")
+
+
+def reclaim_dead_admission_receipts(db_path=None, dry_run=False):
+    """Delete stored turn results belonging to sessions the gateway already reaped.
+
+    Each of those rows holds the full message list of one settled turn (multi-MB on
+    long sessions) and exists only to replay an exact retry of the same request.
+    A session ended by startup/ws orphan reaping can never be retried, and
+    sessions.auto_prune never touches them because the session row still exists,
+    so the blobs otherwise sit there forever. Returns (rows, megabytes).
+    """
+    import sqlite3
+    path = db_path or state_db_path()
+    if not os.path.exists(path):
+        return 0, 0.0
+    join = (
+        "JOIN session_admissions a ON m.key = 'gateway.admission.result.v1.' || a.admission_id "
+        "JOIN sessions s ON s.id = a.target_session_id "
+        "WHERE s.end_reason IN (?, ?)"
+    )
+    con = sqlite3.connect(path, timeout=60)
+    try:
+        cur = con.cursor()
+        cur.execute("PRAGMA busy_timeout=60000")
+        rows, size = cur.execute(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(m.value)), 0) / 1048576.0 "
+            "FROM state_meta m " + join, DEAD_RECEIPT_REASONS).fetchone()
+        if dry_run or not rows:
+            return int(rows or 0), float(size or 0.0)
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("DELETE FROM state_meta WHERE key IN (SELECT m.key FROM state_meta m " + join + ")",
+                    DEAD_RECEIPT_REASONS)
+        con.commit()
+        return int(rows), float(size or 0.0)
     finally:
         con.close()
-    # sessions.title is UNIQUE, so the short id keeps a re-split from colliding with an
-    # earlier continuation of the same chat (and makes two continuations distinguishable).
-    title = "%s — continued %s (%s)" % (row["title"] or session_id[:12],
-                                         time.strftime("%Y-%m-%d"), new_id[:6])
-    # `sessions rename` silently no-ops for a session created by a one-shot run, so the
-    # title is written directly below with the rest of the continuation's metadata.
-    print("  continuation: %s (%r)" % (new_id, title))
+
+
+def state_db_path():
+    return os.path.join(HERMES_HOME, "state.db")
+
+
+def human_bytes(n):
     try:
-        con = sqlite3.connect(STATE_DB, timeout=20)
-        con.execute("PRAGMA busy_timeout=15000")
-        con.execute("UPDATE sessions SET archived = 1 WHERE id = ?", (session_id,))
-        # A one-shot `hermes -z` run leaves last_activity_at empty, which sorts the
-        # continuation to the bottom of the list instead of next to the chats it
-        # continues. Stamp it so it shows up at the top where it is expected.
-        con.execute("UPDATE sessions SET last_activity_at = strftime('%s','now') WHERE id = ?",
-                    (new_id,))
-        # `hermes -z` records the run as source='oneshot', which `sessions list` (and the
-        # desktop list) filter out by default — the continuation would be invisible. Make
-        # it a normal local chat, which is what it is.
-        con.execute("UPDATE sessions SET source = 'local', created_source = 'local',"
-                    " title = ?, title_source = 'manual' WHERE id = ?", (title, new_id))
-        con.commit()
-        con.close()
-        print("  original archived (hidden, not deleted): %s" % session_id)
-    except sqlite3.Error as exc:
-        print("  warning: could not archive the original: %s" % exc)
-    record_history("split", original=session_id, continuation=new_id, tail=tail,
-                   digest_chars=len(digest), original_title=row["title"])
-    if pause:
-        input("\nPress Enter to return to menu...")
-    return 0
+        n = float(n)
+    except (TypeError, ValueError):
+        return "?"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%d B" % n) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+    return "?"
 
 
-def archive_7d():
-    archive_sessions(7)
-
-
-def archive_72h():
-    archive_sessions(3)
-
-
-# --- COMS submenu -------------------------------------------------------------
-
-def coms_launch_dashboard():
-    """Start the stdlib COMS web dashboard and open the browser."""
-    print("\n-- Launch COMS web dashboard --")
-    url = dashboard_url(DASHBOARD_PORT)
-    print("Dashboard: " + url)
-    dashboard_script = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "coms_dashboard.py")
+def state_db_size():
     try:
-        subprocess.Popen(
-            [sys.executable, dashboard_script, "--port", str(DASHBOARD_PORT)])
-        print("Started in a separate window. Close that window to stop it.")
+        return os.path.getsize(state_db_path())
+    except OSError:
+        return 0
+
+
+def wait_for_port_closed(port, timeout=120, host="127.0.0.1"):
+    """Poll until nothing accepts connections on host:port (gateway fully down)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not port_is_listening(port, host):
+            return True
+        time.sleep(1)
+    return False
+
+
+def run_capture_logged(cmd_parts, log_path, timeout):
+    """Run a command, append its output to log_path, return (code, output)."""
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    try:
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=timeout)
+        code = result.returncode
+        out = ((result.stdout or "") + (result.stderr or "")).strip()
+    except FileNotFoundError:
+        return 127, "Error: '%s' not found." % cmd_parts[0]
+    except subprocess.TimeoutExpired:
+        return 124, "Error: timed out after %ss: %s" % (timeout, " ".join(cmd_parts))
     except OSError as exc:
-        print("Could not start the dashboard: %s" % exc)
-    input("\nPress Enter to return to menu...")
-
-
-def coms_list_topics_menu():
-    print("\n-- COMS topics (read-only) --")
-    prefix = input("Prefix filter (Enter for all): ").strip()
+        return 1, "Error running %s: %s" % (" ".join(cmd_parts), exc)
     try:
-        topics = list_topics(prefix or None)
-    except ComsUnavailable as exc:
-        print(exc)
-        input("\nPress Enter to return to menu...")
-        return
-    if not topics:
-        print("(no topics matched)")
+        with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write("\n=== %s ===\n%s\n" % (" ".join(cmd_parts), out))
+    except OSError:
+        pass
+    return code, out
+
+
+def print_tail(text, limit=40):
+    lines = (text or "").splitlines()
+    if len(lines) > limit:
+        print("... (%d earlier lines omitted)" % (len(lines) - limit))
+        lines = lines[-limit:]
+    for line in lines:
+        print(line)
+
+
+def gateway_ancestor_pid(max_depth=8):
+    """PID of a Hermes gateway process that is an ancestor of this one, else None.
+
+    Stopping the gateway from a shell it spawned kills that shell mid-optimize,
+    which can leave state.db half-rewritten. Walk the parent chain and refuse.
+    """
+    try:
+        pid = os.getpid()
+    except OSError:
+        return None
+    for _ in range(max_depth):
+        script = (
+            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId=%d'; "
+            "if ($p) { Write-Output ($p.ParentProcessId.ToString() + [char]124 + "
+            "$p.CommandLine) }" % pid
+        )
+        out = _powershell(script, timeout=25)
+        if not out:
+            return None
+        parent_s, _, cmdline = out.partition("|")
+        if not parent_s.strip().isdigit():
+            return None
+        low = (cmdline or "").lower()
+        if "hermes" in low and "gateway" in low:
+            return pid
+        parent = int(parent_s.strip())
+        if parent <= 0:
+            return None
+        pid = parent
+    return None
+
+
+def optimize_chats_with_restart(assume_yes=False):
+    """Restart the gateway around `hermes sessions optimize` (compact state.db).
+
+    Stops the gateway, runs the non-destructive optimize (FTS merge + VACUUM),
+    then starts the gateway again and verifies it answers. Deletes no messages
+    or sessions; the database file is rewritten in place.
+    """
+    print("\n-- Restart Hermes Gateway & Optimize Chats --")
+    before = state_db_size()
+    print("Database : %s" % state_db_path())
+    print("Size now : %s" % human_bytes(before))
+    print("")
+    print("WHAT THIS DOES")
+    print("  1. Stops the Hermes gateway (all chats, WhatsApp/Telegram replies and")
+    print("     any running agent turn pause or are interrupted).")
+    print("  2. Reclaims stored turn-result receipts belonging to sessions the gateway")
+    print("     already reaped (dead retry entries; no messages or sessions are deleted).")
+    print("  3. Runs 'hermes sessions optimize': merges the full-text search index")
+    print("     and VACUUMs state.db, so the reclaimed space actually leaves the file.")
+    print("  4. Starts the gateway again and verifies the API port answers.")
+    print("")
+    print("WHAT IT DOES NOT DO")
+    print("  - Deletes no conversations, messages, settings, memories or skills.")
+    print("  - It rewrites state.db in place, so do not power off during the run.")
+    print("")
+    print("IMPACT / EXPECTED OUTAGE")
+    print("  - Hermes is offline for the duration: typically 1-5 minutes on a 2.6 GB")
+    print("    database. The desktop app may show 'disconnected' until it returns.")
+    print("  - The desktop app, dashboard or a cron run holding state.db makes")
+    print("    optimize refuse; close the desktop app first and retry if so.")
+    print("")
+    gw_pid = gateway_ancestor_pid()
+    if gw_pid:
+        print("\u2717 Refusing to run: this shell is a child of the Hermes gateway (PID %d)." % gw_pid)
+        print("  Stopping the gateway would kill this process mid-optimize and could")
+        print("  leave state.db half-rewritten.")
+        print("  Run it from a separate terminal outside Hermes:  hermesm  ->  option 4")
+        return False
+
+    if not assume_yes:
+        answer = input("Proceed? Type Y to continue, anything else cancels: ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("Cancelled. Nothing was changed.")
+            return True
+
+    log_path = os.path.join(HERMES_HOME, "logs", "menu-optimize.log")
+    try:
+        with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write("\n=== %s optimize run (before %s) ===\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), human_bytes(before)))
+    except OSError:
+        pass
+
+    ok = True
+
+    print("\n-- Step 1/4: stopping the gateway --")
+    if not port_is_listening(API_PORT):
+        print("Gateway port %d is already free; skipping stop." % API_PORT)
     else:
-        for item in topics[:200]:
-            size = "%d B" % item["size"] if item["size"] else "empty"
-            print("  %-72s %10s" % (item["topic"], size))
-        if len(topics) > 200:
-            print("  … and %d more (use a prefix filter to narrow)" % (len(topics) - 200))
-    input("\nPress Enter to return to menu...")
+        code, out = run_capture_logged(gateway_cmd_parts(["gateway", "stop"]), log_path, 180)
+        print_tail(out, 15)
+        if code not in (0, 1):
+            print("Stop returned exit code %s (continuing to wait for the port)." % code)
+        if wait_for_port_closed(API_PORT, timeout=120):
+            print("[OK] Gateway stopped (port %d closed)." % API_PORT)
+        else:
+            print("\u2717 Port %d still open after 120s - aborting before touching state.db." % API_PORT)
+            print("  Nothing was optimized. Close whatever holds the gateway and retry.")
+            return False
 
+    print("\n-- Step 2/4: optimizing chats (this can take a few minutes) --")
+    try:
+        n_rows, mb = reclaim_dead_admission_receipts()
+        if n_rows:
+            print("Reclaimed %d dead turn-result receipt(s), %.1f MB of rows." % (n_rows, mb))
+        else:
+            print("No dead turn-result receipts to reclaim.")
+    except Exception as exc:
+        print("Receipt reclaim skipped: %s" % exc)
+    code, out = run_capture_logged(gateway_cmd_parts(["sessions", "optimize"]), log_path, 1800)
+    print_tail(out, 40)
+    if code != 0:
+        ok = False
+        print("\n\u2717 'hermes sessions optimize' exited with code %s." % code)
+        if "hold" in out.lower() or "live writer" in out.lower():
+            print("  Something else still holds state.db (desktop app, dashboard, cron).")
+            print("  Close it and run this again.")
 
-def coms_read_note_menu():
-    print("\n-- Read a COMS note --")
-    topic = input("Topic: ").strip()
-    if not topic:
-        print("no topic given")
-        input("\nPress Enter to return to menu...")
-        return
-    body, err = read_note(topic)
-    if err:
-        print(err)
+    print("\n-- Step 3/4: starting the gateway --")
+    code, out = run_capture_logged(gateway_cmd_parts(["gateway", "start"]), log_path, 180)
+    print_tail(out, 15)
+    if code not in (0, 1):
+        print("Start returned exit code %s." % code)
+
+    print("\n-- Step 4/4: verifying --")
+    if wait_for_port_listening(API_PORT, timeout=120):
+        print("[OK] API server listening on http://127.0.0.1:%d" % API_PORT)
     else:
-        print(body)
+        print("\u2717 API server NOT listening on http://127.0.0.1:%d after 120s" % API_PORT)
+        print("  Try: hermesm -> 'Restart Hermes Gateway (default)'")
+        ok = False
+    status = _capture(gateway_cmd_parts(["gateway", "status"]), timeout=60)
+    if status:
+        print_tail(status, 10)
+
+    after = state_db_size()
+    print("\n-- Result --")
+    print("state.db: %s -> %s" % (human_bytes(before), human_bytes(after)))
+    if after and before and after < before:
+        print("Reclaimed: %s" % human_bytes(before - after))
+    print("Log: %s" % log_path)
+    print("[OK] Done." if ok else "[!] Finished with problems (see above).")
+    return ok
+
+
+def optimize_menu():
+    optimize_chats_with_restart(assume_yes=False)
     input("\nPress Enter to return to menu...")
 
 
-def coms_add_message_menu():
-    print("\n-- Post a message to COMS (explicit, retained) --")
-    topic = input("Topic: ").strip()
-    if not topic:
-        print("no topic given")
-        input("\nPress Enter to return to menu...")
-        return
-    message = input("Message: ")
-    print("Sending retained message to %s ..." % topic)
-    ok, out = send_message(topic, message)
-    print(out)
+def venv_sync_check(repair=False):
+    """Diagnose (and optionally repair) the Hermes venv vs uv.lock sync state.
+
+    The gateway's boot check emits "install out of sync (venv: out of sync
+    with uv.lock)" for the SEALED desktop-app payload (Microsoft Store build).
+    That sealed tree cannot be repaired locally — it ships its own venv and
+    the only fix is a vendor artifact rebuild/reinstall (upstream action).
+    The dev checkout under HERMES_HOME, by contrast, is a git tree that PM
+    can sync in place.
+
+    Run from HP menu option: venv-sync [--fix]
+    """
+    print("\n-- Venv / uv.lock sync check --")
+    root = os.path.join(HERMES_HOME, "hermes-agent")
+    sealed_payload = None
+    # Try to locate the sealed payload the gateway actually runs from.
+    try:
+        import re as _re
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+             "Where-Object { $_.CommandLine -match 'gateway' } | "
+             "Select-Object -First 1 -ExpandProperty CommandLine"],
+            capture_output=True, text=True, timeout=30).stdout
+        m = _re.search(r"([A-Za-z]:\\Program Files\\WindowsApps\\.*?hermes-agent)", out)
+        if m:
+            sealed_payload = m.group(1)
+    except Exception:
+        pass
+
+    # Ensure the hermes-agent checkout is on sys.path so hermes_cli imports resolve.
+    _load_pm_modules()
+    from hermes_cli.venv_sync import sync
+    results = []
+    try:
+        results.append(("dev checkout", sync(root, check=True)))
+    except Exception as e:
+        results.append(("dev checkout", {"state": "error", "detail": str(e)}))
+    if sealed_payload:
+        try:
+            results.append(("sealed Store payload", sync(sealed_payload, check=True)))
+        except Exception as e:
+            results.append(("sealed Store payload", {"state": "error", "detail": str(e)}))
+
+    need_fix = False
+    for label, r in results:
+        state = r.get("state")
+        print("  %-20s : %s" % (label, state))
+        if r.get("detail"):
+            print("      detail: %s" % r["detail"])
+        if state in ("would-sync", "failed") or (state == "out-of-sync"):
+            need_fix = True
+
+    if need_fix and repair:
+        print("\nAttempting in-place sync on the dev checkout...")
+        try:
+            r = sync(root, check=False)
+            print("  result:", r)
+            return r.get("ok", False)
+        except Exception as e:
+            print("  sync error: %s" % e)
+            return False
+    if need_fix:
+        print("\nThe dev checkout is out of sync — run `hermesm venv-sync --fix` to repair it.")
+        print("The sealed Store payload cannot be repaired locally; a vendor artifact rebuild (app update/reinstall) is required.")
+    return not need_fix
+
+
+DOCTOR_TIMEOUT = 900
+PURGE_SOURCES = ("cron", "subagent", "kanban")
+
+
+def _config_model_retention():
+    """Return (model.default, model.provider, sessions.retention_days)."""
+    model = provider = retention = None
+    try:
+        lines = open(os.path.join(HERMES_HOME, "config.yaml"),
+                     encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return model, provider, retention
+    section = ""
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw[:1].isspace():
+            section = raw.split(":", 1)[0].strip()
+            continue
+        key, _, val = raw.strip().partition(":")
+        val = val.split("#", 1)[0].strip().strip('"').strip("'")
+        if section == "model":
+            if key == "default":
+                model = val
+            elif key == "provider":
+                provider = val
+        elif section == "sessions" and key == "retention_days":
+            retention = val
+    return model, provider, retention
+
+
+def _run_capture(cmd_parts, timeout=180):
+    """Return (returncode, combined output)."""
+    try:
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return 127, "Error: %r not found." % (cmd_parts[0],)
+    except subprocess.TimeoutExpired:
+        return 124, "Error: timed out after %ss." % timeout
+    return result.returncode, ((result.stdout or "") + (result.stderr or "")).strip()
+
+
+def show_provider_status():
+    print("\n-- Provider / model / auth status --")
+    model, provider, retention = _config_model_retention()
+    print("  config model.default   : %s" % (model or "(unset)"))
+    print("  config model.provider  : %s" % (provider or "(unset)"))
+    print("  sessions.retention_days: %s" % (retention or "(unset)"))
+    print("  state.db size          : %s" % human_bytes(state_db_size()))
+    rc, out = _run_capture(["hermes", "auth", "list"], timeout=120)
+    print("\n-- hermes auth list --")
+    print(out or "(no output)")
+    print("\nNote: x_search prefers an explicit XAI_API_KEY over a SuperGrok OAuth")
+    print("credential. A key that is out of credits makes the tool return zero")
+    print("results with no error -- remove it with: hermes auth remove xai <id>")
+    return rc == 0
+
+
+def run_doctor():
+    print("\n-- Hermes doctor --")
+    print("  Takes 4-6 minutes: probes state.db write-health (only while state.db is")
+    print("  under 1 GB), runs npm audits and 8 provider connectivity checks. Output")
+    print("  is buffered until it finishes, so a quiet screen is expected.")
+    print("  Launching: hermes doctor")
+    rc, out = _run_capture(["hermes", "doctor"], timeout=DOCTOR_TIMEOUT)
+    print(out or "(no output)")
+    if "Found " in out:
+        print("\n[!] Doctor reported issue(s) -- see the 'Found N issue(s)' block above.")
+    elif rc == 0:
+        print("\n[OK] Doctor finished.")
+    return rc == 0
+
+
+def purge_generated_sessions(assume_yes=False):
+    """Delete cron/subagent/kanban sessions older than 1 day, archived included.
+
+    These are never resumable chats, and sessions.auto_prune cannot reach the
+    archived rows where state.db growth actually accumulates. Chat sources
+    (local/gui/whatsapp/cli/tui) are never touched, so compression checkpoints
+    and resume keep working.
+    """
+    print("\n-- Purge generated sessions (cron / subagent / kanban) --")
+    model, provider, retention = _config_model_retention()
+    before = state_db_size()
+    print("  state.db now      : %s" % human_bytes(before))
+    print("  retention_days    : %s  (auto_prune skips archived rows)" % (retention or "(unset)"))
+    print("  Deletes           : cron, subagent, kanban sessions older than 1 day,")
+    print("                      including archived ones.")
+    print("  Keeps             : every chat source (local, gui, whatsapp, cli, tui).")
+    print("  Disk is not reclaimed until a VACUUM runs -- use")
+    print("  'Restart Hermes Gateway & Optimize Chats', or restart the app.")
+    plan, totals = [], 0
+    for src in PURGE_SOURCES:
+        rc, out = _run_capture(["hermes", "sessions", "prune", "--older-than", "1",
+                                "--source", src, "--include-archived", "--dry-run"],
+                               timeout=240)
+        lines = out.splitlines()
+        line = next((l for l in lines if "session(s) match" in l or "No session" in l),
+                    lines[0] if lines else "")
+        plan.append((src, line))
+        m = re.search(r"(\d+) session\(s\) match", line)
+        if m:
+            totals += int(m.group(1))
+    for src, line in plan:
+        print("  %-9s %s" % (src + ":", line or "(no output)"))
+    print("  total matched     : %d session(s)" % totals)
+    if not totals:
+        print("[OK] Nothing to purge.")
+        return True
+    if not assume_yes:
+        try:
+            answer = input("\nProceed with the purge? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes"):
+            print("Cancelled -- nothing deleted.")
+            return True
+    failed = 0
+    for src in PURGE_SOURCES:
+        rc, out = _run_capture(["hermes", "sessions", "prune", "--older-than", "1",
+                                "--source", src, "--include-archived", "--yes"], timeout=900)
+        line = next((l for l in out.splitlines() if "Pruned" in l or "No session" in l), "")
+        print("  %-9s %s" % (src + ":", line or "(no output)"))
+        if rc not in (0, 1):
+            failed += 1
+    after = state_db_size()
+    print("\n  state.db before/after: %s -> %s" % (human_bytes(before), human_bytes(after)))
+    if after >= before:
+        print("  (unchanged on disk -- expected: pages are freed; the file shrinks on VACUUM)")
+    print("[OK] Purge finished." if not failed else "[!] %d source(s) reported errors." % failed)
+    return failed == 0
+
+
+def gateway_status():
+    """Gateway status, plus the Scheduled Task's real last-run state."""
+    print("\n-- Gateway status --")
+    print("Launching: hermes gateway status")
+    rc, out = _run_capture(["hermes", "gateway", "status"], timeout=120)
+    print(out or "(no output)")
+    task_out = _capture(["schtasks", "/query", "/tn", "Hermes_Gateway", "/fo", "list", "/v"], timeout=60)
+    last, ran = "", ""
+    for line in task_out.splitlines():
+        if "Last Result" in line:
+            last = line.strip()
+        elif "Last Run Time" in line:
+            ran = line.split(":", 1)[1].strip()
+    if last:
+        print("\n  Scheduled Task: %s   (last run: %s)" % (last, ran or "?"))
+        if "267011" in last:
+            print("  [!] 267011 = SCHED_S_TASK_HAS_NOT_RUN -- the task is registered but has")
+            print("      never fired. Whatever gateway is running now was started another way,")
+            print("      so 'task exists' is not the same as 'task supervises the gateway'.")
+    return rc == 0
+
+
+def _menu_action(action):
+    try:
+        action()
+    except KeyboardInterrupt:
+        print("\nCancelled.")
     input("\nPress Enter to return to menu...")
 
 
-def coms_check_menu():
-    print(coms_check_text())
-    input("\nPress Enter to return to menu...")
+def provider_status_menu():
+    _menu_action(show_provider_status)
 
 
-coms_items = [
-    {
-        "label": "Launch COMS web dashboard",
-        "cmd": "hermesm coms-dashboard  (stdlib server on 127.0.0.1:8787)",
-        "handler": coms_launch_dashboard,
-    },
-    {
-        "label": "List COMS topics/notes (read-only)",
-        "cmd": "hermesm coms-topics [prefix]",
-        "handler": coms_list_topics_menu,
-    },
-    {
-        "label": "Read a note (prompt for topic)",
-        "cmd": "hermesm coms-note <topic>",
-        "handler": coms_read_note_menu,
-    },
-    {
-        "label": "Add / post a message to COMS (explicit, retained)",
-        "cmd": "hermesm coms-add <topic> <message>",
-        "handler": coms_add_message_menu,
-    },
-    {
-        "label": "Check COMS health / errors",
-        "cmd": "hermesm coms-check  (broker reachability + coms guard)",
-        "handler": coms_check_menu,
-    },
-]
+def doctor_menu():
+    _menu_action(run_doctor)
 
 
-def coms_menu():
-    """Nested COMS submenu (rendered by the existing run_menu loop)."""
-    run_menu("COMS Menu", coms_items)
+def purge_menu():
+    _menu_action(purge_generated_sessions)
+
+
+def _harden_stdout():
+    """Never let a stray non-cp1252 glyph abort a run mid-print (the menu may
+    run on legacy Windows consoles). Degrade unencodable chars instead."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
 
 
 def main():
+    _harden_stdout()
     args = [a for a in sys.argv[1:]]
     if args:
         command = args[0].strip().lower()
         if command in ("fix-whatsapp", "fixwhatsapp", "whatsapp-fix"):
             restart = any(a in ("-r", "--restart") for a in args[1:])
             raise SystemExit(0 if fix_whatsapp(restart=restart, interactive=False) else 1)
-        if command in ("health", "snapshot"):
-            raise SystemExit(0 if run_health_snapshot(pause=False) == 0 else 1)
-        if command in ("stalls", "stall", "locks"):
-            minutes = 180
-            if "--minutes" in args:
-                index = args.index("--minutes")
-                if index + 1 < len(args):
-                    try:
-                        minutes = int(args[index + 1])
-                    except ValueError:
-                        print("--minutes needs a whole number of minutes")
-                        raise SystemExit(2)
-            raise SystemExit(0 if run_stall_report(minutes=minutes, pause=False) == 0 else 1)
-        if command in ("update-doctor", "updatedoctor", "update-status", "stuck-update"):
-            fix = "--fix" in args
-            return_code = run_update_doctor(
-                fix=fix,
-                assume_yes="--yes" in args,
-                relaunch="--no-relaunch" not in args,
-                pause=False,
-            )
-            raise SystemExit(return_code)
-        if command in ("disk", "disk-report", "space"):
-            forwarded = [a for a in args[1:] if a.startswith("--") or a.replace(".", "").isdigit()]
-            raise SystemExit(run_disk_report(forwarded, pause=False))
+        if command in ("optimize", "optimise", "compact"):
+            yes = any(a in ("-y", "--yes") for a in args[1:])
+            ok = optimize_chats_with_restart(assume_yes=yes)
+            raise SystemExit(0 if ok else 1)
+        if command == "gateway":
+            sub = args[1].lower() if len(args) > 1 else ""
+            rest = args[2:]
+            if sub == "restart":
+                hard = any(a in ("--all", "--force") for a in rest)
+                yes = any(a in ("-y", "--yes", "--interrupt") for a in rest)
+                detach = not any(a in ("--foreground", "-f") for a in rest)
+                ok = gateway_restart_hard(assume_yes=yes or hard, detach=detach)
+                raise SystemExit(0 if ok else 1)
+            if sub == "status":
+                gateway_status()
+                return
+            print("Usage: hermesm gateway restart [--all|--force] [-y] [--detach|--foreground]")
+            print("       hermesm gateway status")
+            raise SystemExit(2)
+        if command in ("venv-sync", "venvsync", "venv"):
+            fix = any(a in ("--fix", "-f") for a in args[1:])
+            raise SystemExit(0 if venv_sync_check(repair=fix) else 1)
+        if command in ("whatsapp", "wa"):
+            sub = args[1].lower() if len(args) > 1 else "diagnose"
+            repair = any(a in ("--repair", "-r") for a in args[2:])
+            ok = whatsapp_diagnose(repair=repair)
+            raise SystemExit(0 if ok else 1)
+        if command in ("status", "providers", "auth"):
+            raise SystemExit(0 if show_provider_status() else 1)
+        if command in ("coms", "bus", "coms-status"):
+            here = os.path.dirname(os.path.abspath(__file__))
+            sub = args[1].strip().lower() if len(args) > 1 else ""
+            if sub in ("web", "dashboard", "ui", "serve"):
+                script = os.path.join(here, "coms_dashboard.py")
+                print("Starting the COMS dashboard on http://127.0.0.1:8787  (Ctrl+C to stop)")
+                raise SystemExit(subprocess.run([sys.executable, script]).returncode)
+            script = os.path.join(here, "coms_status.py")
+            raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
         if command in ("ai", "ai-status", "local-ai", "models"):
-            script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                  "maintenance", "ai_status.py")
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_status.py")
             forwarded = [x for x in args[1:] if x.startswith("--") or x.isdigit()]
             raise SystemExit(subprocess.run([sys.executable, script] + forwarded).returncode)
-        if command in ("maintenance", "maint"):
-            purge_days = 0
-            if "--purge-days" in args:
-                index = args.index("--purge-days")
-                try:
-                    purge_days = int(args[index + 1])
-                except (IndexError, ValueError):
-                    print("--purge-days needs a number of days")
-                    raise SystemExit(2)
-            rc = run_maintenance(
-                stop_gateway="--stop-gateway" in args,
-                purge_days=purge_days,
-                dry_run="--dry-run" in args,
-                interactive=False,
-            )
-            raise SystemExit(0 if rc == 0 else 1)
-        if command in ("archive", "archive-7d", "archive-72h"):
-            days = 7
-            if command == "archive-72h":
-                days = 3
-            if "--days" in args:
-                index = args.index("--days")
-                try:
-                    days = int(args[index + 1])
-                except (IndexError, ValueError):
-                    print("--days needs a number of days")
-                    raise SystemExit(2)
-            sources = None
-            if "--sources" in args:
-                index = args.index("--sources")
-                try:
-                    sources = [s.strip() for s in args[index + 1].split(",") if s.strip()]
-                except IndexError:
-                    print("--sources needs a comma-separated list")
-                    raise SystemExit(2)
-            rc = archive_sessions(days, dry_run="--dry-run" in args, sources=sources,
-                                  pause=False)
-            raise SystemExit(0 if rc == 0 else 1)
-        if command in ("split", "continue"):
-            if len(args) < 2:
-                print("Usage: hermesm split <session-id> [--tail N]")
-                raise SystemExit(2)
-            tail = 20
-            if "--tail" in args:
-                index = args.index("--tail")
-                try:
-                    tail = int(args[index + 1])
-                except (IndexError, ValueError):
-                    print("--tail needs a number")
-                    raise SystemExit(2)
-            raise SystemExit(split_session(args[1], tail=tail, pause=False))
-        if command in ("history", "archives"):
-            raise SystemExit(history_report(pause=False))
-        if command in ("restore", "unarchive"):
-            if len(args) < 2:
-                print("Usage: hermesm restore <session-id>")
-                raise SystemExit(2)
-            raise SystemExit(restore_session(args[1], pause=False))
-        if command in ("coms-menu", "coms_menu"):
-            coms_menu()
-            raise SystemExit(0)
-        if command in ("coms-dashboard", "coms_dashboard"):
-            port = DASHBOARD_PORT
-            if "--port" in args:
-                index = args.index("--port")
-                try:
-                    port = int(args[index + 1])
-                except (IndexError, ValueError):
-                    print("--port needs a port number")
-                    raise SystemExit(2)
-            start_dashboard(port, open_browser="--no-browser" not in args)
-            raise SystemExit(0)
-        if command in ("coms-topics", "coms_topics"):
-            prefix = None
-            if len(args) > 1 and not args[1].startswith("-"):
-                prefix = args[1]
-            try:
-                topics = list_topics(prefix)
-            except ComsUnavailable as exc:
-                print(exc)
-                raise SystemExit(1)
-            for item in topics:
-                size = "%d B" % item["size"] if item["size"] else "empty"
-                print("%-72s %10s" % (item["topic"], size))
-            raise SystemExit(0)
-        if command in ("coms-note", "coms_note"):
-            if len(args) < 2:
-                print("Usage: hermesm coms-note <topic>")
-                raise SystemExit(2)
-            body, err = read_note(args[1])
-            if err:
-                print(err)
-                raise SystemExit(1)
-            print(body)
-            raise SystemExit(0)
-        if command in ("coms-add", "coms_add"):
-            if len(args) < 3:
-                print("Usage: hermesm coms-add <topic> <message>")
-                raise SystemExit(2)
-            message = " ".join(args[2:])
-            ok, out = send_message(args[1], message)
-            print(out)
-            raise SystemExit(0 if ok else 1)
-        if command in ("coms-check", "coms_check"):
-            print(coms_check_text())
-            raise SystemExit(0)
+        if command in ("doctor", "doc"):
+            raise SystemExit(0 if run_doctor() else 1)
+        if command in ("purge", "purge-sessions", "purge-generated"):
+            yes = any(a in ("-y", "--yes") for a in args[1:])
+            raise SystemExit(0 if purge_generated_sessions(assume_yes=yes) else 1)
         if command in ("-h", "--help", "help"):
-            print("Usage: hermesm [COMMAND]")
-            print("  (no arguments)           interactive menu")
-            print("  health                   read-only store/log snapshot (~10s)")
-            print("  stalls [--minutes N]     why a chat hung: mutex holders, pool ceiling (180)")
-            print("  update-doctor            is an update stuck/owed? stage, marker, stack, stamp")
-            print("     --fix [--yes]         recover: kill the stuck tail, finish it, relaunch")
-            print("     --no-relaunch         with --fix, do not start the Desktop afterwards")
-            print("  disk [--budget S]        bounded HERMES_HOME size report (default 90s)")
-            print("     --prune-scratch N     list cache/scratch entries untouched for N days")
-            print("     --pm-gc               run `hermes pm gc` (drops unreferenced tool versions)")
-            print("     --apply               with the two flags above, actually delete/run")
-            print("  maintenance [flags]      archive old sessions, optimize, snapshot")
-            print("     --dry-run             show what would be archived, change nothing")
-            print("     --stop-gateway        stop the gateway so optimize can VACUUM")
-            print("     --purge-days N        delete archived machine rows older than N days")
-            print("  archive --days N         archive sessions older than N days (7d preset)")
-            print("  archive-7d               archive sessions older than 7 days")
-            print("  archive-72h              archive sessions older than 72 hours (aggressive)")
-            print("     --dry-run             preview; --sources cron,subagent limits the sources")
-            print("  history                  archive log, backup paths, restore steps")
-            print("  restore <session-id>     clear the archived flag so a session comes back")
-            print("  split <session-id>       seed a small continuation from a huge session")
-            print("     --tail N              messages of recent context to carry over (20)")
-            print("  fix-whatsapp [--restart] repair PM npm, bridge deps, dependency stamp")
-            print("  coms-menu               open the nested COMS submenu")
-            print("  coms-dashboard          start the web dashboard + open the browser")
-            print("     --no-browser         with coms-dashboard, do not open a browser")
-            print("     --port N             dashboard port (default 8787)")
-            print("  coms-topics [prefix]    list COMS retained notes/topics (read-only)")
-            print("  coms-note <topic>       read one COMS note")
-            print("  coms-add <topic> <msg>  post a message to COMS (explicit, retained)")
-            print("  coms-check              COMS health / error check (broker + coms guard)")
+            print("Usage: hermesm [fix-whatsapp [--restart]] [gateway restart [--force] [-y]] [whatsapp diagnose [--repair]] [venv-sync [--fix]]")
+            print("  (no arguments)         interactive menu")
+            print("  fix-whatsapp           repair PM npm, bridge deps, dependency stamp")
+            print("  fix-whatsapp --restart repair, restart the gateway, verify /health")
+            print("  gateway restart --force truly restart the gateway: kill ALL gateway")
+            print("                         processes across profiles (clean config reload),")
+            print("                         interrupt live sessions, restart detached, verify")
+            print("  gateway status          show gateway status")
+            print("  venv-sync              diagnose venv vs uv.lock sync (dev checkout;")
+            print("                         sealed Store payload requires vendor artifact rebuild)")
+            print("  venv-sync --fix        attempt in-place sync on the dev checkout")
+            print("  status                 active model/provider, retention, state.db size, auth list")
+            print("  doctor                 run hermes doctor (4-6 min, buffered output)")
+            print("  purge [--yes]          delete cron/subagent/kanban sessions >1 day (keeps chats)")
+            print("  optimize [-y]           stop the gateway, compact state.db")
+            print("                         (sessions optimize: FTS merge + VACUUM,")
+            print("                         deletes nothing), start it again, verify")
             print("Helper doc: " + WHATSAPP_HELPER_DOC)
             return
         print("Unknown command: %s" % args[0])
-        print("Usage: hermesm [health|stalls|update-doctor|disk|maintenance|fix-whatsapp|coms-menu|coms-check] [-h]")
+        print("Usage: hermesm [fix-whatsapp [--restart]] [gateway restart [--force] [-y]]")
         raise SystemExit(2)
     items = [
         {
@@ -1481,6 +1775,16 @@ def main():
             "label": "Restart Hermes Gateway (default)",
             "cmd": "hermes.exe -p default gateway restart (Microsoft Store build via app alias)",
             "handler": lambda: run_gateway_command("Restart Hermes Gateway (default)", ["gateway", "restart"]),
+        },
+        {
+            "label": "Restart Hermes Gateway (FORCE: kill all + interrupt sessions)",
+            "cmd": "hermesm gateway restart --force -y --detach (clean config reload)",
+            "handler": lambda: gateway_restart_hard(assume_yes=True, detach=True),
+        },
+        {
+            "label": "Restart Hermes Gateway & Optimize Chats (compact state.db)",
+            "cmd": "hermes gateway stop; hermes sessions optimize; hermes gateway start",
+            "handler": optimize_menu,
         },
         {
             "label": "Run Hermes Gateway",
@@ -1503,44 +1807,29 @@ def main():
             "handler": fix_whatsapp_menu,
         },
         {
-            "label": "Hermes health snapshot (read-only, ~10s)",
-            "cmd": "hermesm health  (store size, huge sessions, mutex warnings, scratch size)",
-            "handler": run_health_snapshot,
+            "label": "Diagnose/Repair WhatsApp bridge (copy hash + session + health)",
+            "cmd": "hermesm whatsapp diagnose [--repair]",
+            "handler": lambda: whatsapp_diagnose(repair=False),
         },
         {
-            "label": "Hermes update doctor (is an update stuck? why?)",
-            "cmd": "hermesm update-doctor  (last stage, marker, tail stack, install stamp)",
-            "handler": lambda: run_update_doctor(pause=True),
+            "label": "Check/Repair venv vs uv.lock sync (install out of sync)",
+            "cmd": "hermesm venv-sync [--fix]  (dev checkout only; sealed Store payload needs vendor rebuild)",
+            "handler": lambda: venv_sync_check(repair=False),
         },
         {
-            "label": "Hermes disk report (bounded size, safe prune of old scratch)",
-            "cmd": "hermesm disk [--prune-scratch N] [--pm-gc] [--apply]",
-            "handler": disk_menu,
+            "label": "Provider / model / auth status (x_search credential trap)",
+            "cmd": "hermesm status  (config model+provider, retention, state.db size, auth list)",
+            "handler": provider_status_menu,
         },
         {
-            "label": "Hermes maintenance (archive old sessions, optimize, snapshot)",
-            "cmd": "hermesm maintenance [--stop-gateway] [--dry-run] [--purge-days N]",
-            "handler": maintenance_menu,
+            "label": "Run hermes doctor (4-6 min, buffered)",
+            "cmd": "hermesm doctor",
+            "handler": doctor_menu,
         },
         {
-            "label": "Archive sessions older than 7 days",
-            "cmd": "hermes sessions archive --older-than 7d --yes  (hidden, not deleted)",
-            "handler": archive_7d,
-        },
-        {
-            "label": "Archive sessions older than 72 hours (aggressive)",
-            "cmd": "hermes sessions archive --older-than 3d --yes  (hidden, not deleted)",
-            "handler": archive_72h,
-        },
-        {
-            "label": "Archive history, backup paths and restore steps",
-            "cmd": "hermesm history  (maintenance/history.jsonl + exports + restore how-to)",
-            "handler": history_report,
-        },
-        {
-            "label": "COMS - view/monitor the inter-agent bus",
-            "cmd": "hermesm coms-menu  (submenu: dashboard, topics, notes, send, health)",
-            "handler": coms_menu,
+            "label": "Purge generated sessions (cron/subagent/kanban, keeps chats)",
+            "cmd": "hermesm purge [--yes]  (older than 1 day, archived included)",
+            "handler": purge_menu,
         },
     ]
     run_menu("Hermes Menu", items)

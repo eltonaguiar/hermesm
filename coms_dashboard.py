@@ -148,6 +148,58 @@ def run_coms(args, timeout=60):
 
 # --- COMS operations ----------------------------------------------------------
 
+def _status_script():
+    """Path to coms_status.py (paho-backed), which works when the COMS CLI can't
+    find a python with paho. Same directory first, then the home-dir copy."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for p in (os.path.join(here, "coms_status.py"),
+              os.path.join(here, "coms_status_live.py"),
+              r"C:\Users\zerou\coms_status.py"):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _status_python():
+    for p in (r"C:\Users\zerou\AppData\Local\Programs\Python\Python314\python.exe",
+              r"C:\Users\zerou\AppData\Local\Programs\Python\Python313\python.exe"):
+        if os.path.isfile(p):
+            return p
+    return sys.executable
+
+
+def _fallback(prefix, wait=6):
+    """[(topic, size)] from coms_status.py ls --json, or []."""
+    script = _status_script()
+    if not script:
+        return []
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV")}
+    try:
+        r = subprocess.run([_status_python(), script, "ls", prefix or "#",
+                            "--wait", str(wait), "--json"],
+                           capture_output=True, text=True, timeout=wait + 40, env=env)
+        rows = json.loads((r.stdout or "[]").strip() or "[]")
+        return [(x["topic"], int(x.get("size") or 0)) for x in rows]
+    except Exception:
+        return []
+
+
+def _fallback_note(topic, wait=5):
+    script = _status_script()
+    if not script:
+        return None
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV")}
+    try:
+        r = subprocess.run([_status_python(), script, "read", topic, "--wait", str(wait), "--json"],
+                           capture_output=True, text=True, timeout=wait + 40, env=env)
+        d = json.loads((r.stdout or "{}").strip() or "{}")
+        return next(iter(d.values())) if d else None
+    except Exception:
+        return None
+
+
 def list_topics(prefix=None, timeout=40):
     """Return [{'topic': ..., 'size': int}] from `coms topics`, or raise."""
     args = ["topics"]
@@ -161,7 +213,10 @@ def list_topics(prefix=None, timeout=40):
     else:
         args.append("#")
     args += ["--wait", "2"]
-    _rc, out, _err = run_coms(args, timeout=timeout)
+    try:
+        _rc, out, _err = run_coms(args, timeout=timeout)
+    except ComsUnavailable:
+        return [{"topic": t, "size": s} for t, s in _fallback(prefix)]
     topics = []
     for line in out.splitlines():
         s = line.strip()
@@ -182,6 +237,8 @@ def list_topics(prefix=None, timeout=40):
             except ValueError:
                 continue
         topics.append({"topic": topic, "size": size})
+    if not topics:
+        topics = [{"topic": t, "size": s} for t, s in _fallback(prefix)]
     return topics
 
 
@@ -190,8 +247,12 @@ def read_note(topic, timeout=40):
     try:
         rc, out, err = run_coms(["note", topic, "--wait", "1"], timeout=timeout)
     except ComsUnavailable as exc:
-        return None, str(exc)
+        body = _fallback_note(topic)
+        return (body, None) if body else (None, str(exc))
     if rc != 0:
+        body = _fallback_note(topic)
+        if body:
+            return body, None
         return None, (err or out or "note returned exit %d" % rc).strip()
     lines = out.splitlines()
     if lines and lines[-1].startswith("--- ") and " B from " in lines[-1]:
