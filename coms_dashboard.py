@@ -362,6 +362,17 @@ HTML_PAGE = r"""<!doctype html>
     <button id="tab-health" onclick="show('health'); loadHealth()">Health</button>
   </nav>
 </header>
+<style>
+#note-modal { position:fixed; inset:0; background:rgba(0,0,0,.72); display:flex; align-items:center; justify-content:center; z-index:50; }
+#note-modal.hidden { display:none; }
+#note-panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; width:min(1100px,92vw); max-height:84vh; display:flex; flex-direction:column; }
+#note-head { display:flex; gap:12px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); }
+#note-title { font-weight:600; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#note-head button { margin-left:auto; }
+#note-body { white-space:pre-wrap; font:12px/1.5 ui-monospace,Consolas,monospace; padding:14px; overflow:auto; }
+.card { cursor:pointer; }
+.card:hover { border-color:var(--accent); }
+</style>
 <main>
 
   <div id="tab-view">
@@ -393,6 +404,13 @@ HTML_PAGE = r"""<!doctype html>
   </div>
 
 </main>
+
+<div id="note-modal" class="hidden" onclick="if(event.target===this)closeNote()">
+  <div id="note-panel">
+    <div id="note-head"><span id="note-title"></span><button onclick="closeNote()">Close</button></div>
+    <pre id="note-body"></pre>
+  </div>
+</div>
 <script>
 let data = [];
 
@@ -402,6 +420,7 @@ function show(name) {
     document.getElementById("tab-"+t).classList.toggle("active", t === name);
   });
   if (name === "view") loadTopics();
+  if (name === "health") loadHealth();
   if (name === "add") document.getElementById("add-banner").style.display = "none";
 }
 
@@ -453,12 +472,28 @@ function renderCards() {
   cardsEl.innerHTML = note + shown.map(function(t){
     const size = t.size ? t.size + " B" : "empty";
     const snip = t.snippet ? '<div class="snip">' + esc(t.snippet) + '</div>' : "";
-    return '<div class="card"><div class="topic">' + esc(t.topic) + '</div>' +
+    return '<div class="card" onclick="openNote(this)" data-topic="' + esc(t.topic) + '"><div class="topic">' + esc(t.topic) + '</div>' +
            '<div class="meta">' + size + (t.error ? " · " + esc(t.error) : "") + '</div>' + snip + '</div>';
   }).join("");
 }
 
-function applyFilter() { renderCards(); }
+function applyFilter() { loadTopics(); }
+
+async function openNote(el) {
+  const topic = el.getAttribute("data-topic");
+  const box = document.getElementById("note-modal");
+  document.getElementById("note-title").textContent = topic;
+  document.getElementById("note-body").textContent = "Loading...";
+  box.classList.remove("hidden");
+  try {
+    const j = await getJSON("/api/note?topic=" + encodeURIComponent(topic));
+    document.getElementById("note-body").textContent = j.error ? ("ERROR: " + j.error) : (j.body || "(empty)");
+  } catch (e) {
+    document.getElementById("note-body").textContent = "failed: " + e;
+  }
+}
+function closeNote() { document.getElementById("note-modal").classList.add("hidden"); }
+document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeNote(); });
 
 async function loadHealth() {
   const j = await getJSON("/api/health");
@@ -542,6 +577,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/topics":
             prefix = (query.get("prefix") or [""])[0].strip() or None
+            want_snips = (query.get("snippets") or ["0"])[0] in ("1", "true", "yes")
             try:
                 topics = list_topics(prefix)
             except ComsUnavailable as exc:
@@ -556,8 +592,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 else:
                     item["snippet"] = body[:300]
                 return item
-            with ThreadPoolExecutor(max_workers=6) as ex:
-                list(ex.map(_with_snippet, topics[:12]))
+            if want_snips:
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    list(ex.map(_with_snippet, topics[:8]))
             self._send_json({"topics": topics})
             return
         if path == "/api/note":
