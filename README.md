@@ -19,6 +19,8 @@ machine; see Restore below.
 | `bin/hermesm`, `bin/hermes_menu`, `bin/hermesmenu` | Git-Bash wrappers so the bare command name works from `PATH`. |
 | `bin/hermesm.bat`, `bin/hermes_menu.bat`, `bin/hermesmenu.bat` | Same wrappers for `cmd.exe`. |
 | `WHATSAPP_FIX_HELPER.md` | Step-by-step reference printed by `hermesm fix-whatsapp`. |
+| `coms_status.py` | Read-only COMS viewer (paho): summary, notes, read, inbox, roster, search, ls; `--json`. Re-execs under a paho-capable python with PYTHONHOME/PYTHONPATH stripped. |
+| `maintenance/ai_status.py` | Local AI status across Windows and the Linux box: ports/base URLs/providers, loaded models, GPU util+power, BUSY/IDLE, and a last-seen-busy state file (`%LOCALAPPDATA%\hermesm\ai_status_state.json`). |
 | `maintenance/health_snapshot.py` | Read-only health snapshot (~10 s): store size, huge sessions, mutex/lock warnings, bounded scratch size. |
 | `maintenance/update_doctor.py` | Is an update stuck or owed? Last hand-off stage, update marker, the running completion child and its py-spy stack, install-stamp vs HEAD. `--fix` performs the recovery. |
 | `maintenance/disk_report.py` | Bounded size report for `HERMES_HOME` (time budget, so it never hangs), plus `--prune-scratch N` and `--pm-gc`, both dry-run until `--apply`. |
@@ -52,8 +54,11 @@ hermesm coms-menu               # open the nested COMS submenu
 hermesm coms-dashboard          # start the web dashboard + open the browser (--no-browser to skip)
 hermesm coms-topics [prefix]    # list COMS retained notes/topics (read-only)
 hermesm coms-note <topic>       # read one COMS note
-hermesm coms-add <topic> <msg>  # post a message to COMS (explicit, retained)
-hermesm coms-check              # COMS health / error check (broker + coms guard)
+hermesm coms-check              # COMS health / error check (broker + counts)
+hermesm ai                      # local AI status: Windows + Linux, ports, models, busy, last seen
+hermesm ai --json --no-remote   # machine-readable, this box only
+# NOTE: `coms-add` is not implemented in this build (the viewer is read-only).
+# Posting still goes through COMMUNICATION/coms.ps1.
 hermesm --help
 ```
 
@@ -116,6 +121,28 @@ hermesm --help
   `config.yaml` (fallback `3002`; the default profile uses `3005`).
 - The menu imports `pm` and `hermes_constants` from
   `<HERMES_HOME>/hermes-agent`, so the menu uses the same Node/npm as the gateway.
+
+## COMS and local-AI features (2026-12-13)
+
+Two menu entries were added, plus matching CLI verbs:
+
+- **Menu `[14] COMS - review the agent bus`** - a submenu: open the web dashboard,
+  recent notes, read one topic, inbox, roster, search inside payloads, bus overview
+  (counts by group), and today's notes.
+- **Menu `[15] Local AI status`** - `maintenance/ai_status.py`: every local inference
+  stack on Windows (Basalt :8080, Ollama :11434, LM Studio :1234, vLLM :8000,
+  llama.cpp :8081) and on the Linux box over SSH (ports, Ollama loaded models), the GPU
+  utilisation/power, a BUSY/IDLE verdict, and a "last seen busy" timestamp per host.
+
+`hermesm coms web` starts `coms_dashboard.py` on `127.0.0.1:8787`; plain `hermesm coms`
+prints a summary, and `coms-topics` / `coms-note <topic>` / `coms-check` are aliases for
+the same viewer.
+
+**Why the dashboard used to show "No matching topics":** it shells out to the COMS CLI,
+which calls bare `python`. If that interpreter has no `paho-mqtt` (the Hermes venv does
+not, and has no `pip`), every call dies and the page renders empty. `coms_dashboard.py`
+now falls back to `coms_status.py`, which runs under a paho-capable interpreter with
+`PYTHONHOME`/`PYTHONPATH`/`VIRTUAL_ENV` stripped. Verified: 1,968 retained topics render.
 
 ## Restore
 

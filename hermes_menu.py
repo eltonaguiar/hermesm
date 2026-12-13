@@ -1723,6 +1723,20 @@ def main():
             raise SystemExit(0 if ok else 1)
         if command in ("status", "providers", "auth"):
             raise SystemExit(0 if show_provider_status() else 1)
+        if command == "coms-menu":
+            coms_submenu()
+            return
+        if command == "coms-dashboard":
+            coms_dashboard_menu()
+            return
+        if command == "coms-topics":
+            raise SystemExit(_coms(["ls", (args[1] if len(args) > 1 else "#"), "--wait", "6"]))
+        if command == "coms-note":
+            if len(args) < 2:
+                print("usage: hermesm coms-note <topic>"); raise SystemExit(2)
+            raise SystemExit(_coms(["read", args[1]]))
+        if command == "coms-check":
+            raise SystemExit(_coms(["summary", "--limit", "5"]))
         if command in ("coms", "bus", "coms-status"):
             here = os.path.dirname(os.path.abspath(__file__))
             sub = args[1].strip().lower() if len(args) > 1 else ""
@@ -1764,6 +1778,122 @@ def main():
         print("Unknown command: %s" % args[0])
         print("Usage: hermesm [fix-whatsapp [--restart]] [gateway restart [--force] [-y]]")
         raise SystemExit(2)
+def _local_script(name):
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+
+
+def local_ai_status_menu():
+    """Windows + Linux local-AI status: ports, models, busy, last seen."""
+    print("\n-- Local AI status (Windows + Linux) --")
+    script = _local_script("ai_status.py")
+    if not os.path.isfile(script):
+        print("Missing: %s" % script)
+    else:
+        try:
+            subprocess.run([sys.executable, script], timeout=180)
+        except Exception as exc:
+            print("failed to run ai_status.py: %s" % exc)
+    input("\nPress Enter to return to menu...")
+
+
+def _coms(args, timeout=120):
+    script = _local_script("coms_status.py")
+    if not os.path.isfile(script):
+        print("Missing: %s" % script)
+        return 1
+    try:
+        return subprocess.run([sys.executable, script] + list(args), timeout=timeout).returncode
+    except Exception as exc:
+        print("failed: %s" % exc)
+        return 1
+
+
+def _dashboard_running(port=8787):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+def coms_dashboard_menu():
+    """Start the COMS web UI (127.0.0.1:8787) if it is not already up."""
+    print("\n-- COMS web dashboard --")
+    if _dashboard_running():
+        print("Already running: http://127.0.0.1:8787/")
+        input("\nPress Enter to return to menu...")
+        return
+    script = _local_script("coms_dashboard.py")
+    if not os.path.isfile(script):
+        print("Missing: %s" % script)
+        input("\nPress Enter to return to menu...")
+        return
+    print("Starting on http://127.0.0.1:8787/  (close this window or Ctrl+C to stop)")
+    try:
+        subprocess.Popen([sys.executable, script],
+                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    except Exception as exc:
+        print("failed to start: %s" % exc)
+        input("\nPress Enter to return to menu...")
+        return
+    for _ in range(20):
+        if _dashboard_running():
+            break
+        time.sleep(0.4)
+    print("Dashboard: http://127.0.0.1:8787/" if _dashboard_running() else "did not come up - see console")
+    input("\nPress Enter to return to menu...")
+
+
+def coms_submenu():
+    """COMS: human review of the agent bus."""
+    while True:
+        print("\n========================================")
+        print("  COMS - agent bus")
+        print("========================================")
+        print("  [1] Open the web dashboard (127.0.0.1:8787)")
+        print("  [2] Recent notes")
+        print("  [3] Read a note (enter a topic)")
+        print("  [4] Inbox topics")
+        print("  [5] Roster / registry")
+        print("  [6] Search inside payloads")
+        print("  [7] Bus overview (counts by group)")
+        print("  [8] Read today's notes")
+        print("  [0] Back")
+        print("========================================")
+        choice = input("Select an option: ").strip()
+        if choice == "0":
+            return
+        if choice == "1":
+            coms_dashboard_menu()
+        elif choice == "2":
+            _coms(["notes", "--limit", "25"])
+            input("\nPress Enter to return...")
+        elif choice == "3":
+            topic = input("Topic: ").strip()
+            if topic:
+                _coms(["read", topic])
+            input("\nPress Enter to return...")
+        elif choice == "4":
+            _coms(["inbox", "--limit", "30"])
+            input("\nPress Enter to return...")
+        elif choice == "5":
+            _coms(["roster", "--limit", "30"])
+            input("\nPress Enter to return...")
+        elif choice == "6":
+            needle = input("Text to find: ").strip()
+            if needle:
+                _coms(["search", needle, "--limit", "20"])
+            input("\nPress Enter to return...")
+        elif choice == "7":
+            _coms(["summary", "--limit", "12"])
+            input("\nPress Enter to return...")
+        elif choice == "8":
+            _coms(["notes", "--since", time.strftime("%Y-%m-%d"), "--limit", "30"])
+            input("\nPress Enter to return...")
+        else:
+            print("Invalid input.")
+
+
     items = [
         {
             "label": "Run Hermes Dashboard",
@@ -1830,6 +1960,16 @@ def main():
             "label": "Purge generated sessions (cron/subagent/kanban, keeps chats)",
             "cmd": "hermesm purge [--yes]  (older than 1 day, archived included)",
             "handler": purge_menu,
+        },
+        {
+            "label": "COMS - review the agent bus (dashboard, notes, inbox, search)",
+            "cmd": "hermesm coms [web|notes|read|inbox|roster|search|ls]",
+            "handler": coms_submenu,
+        },
+        {
+            "label": "Local AI status (Windows + Linux: ports, models, busy, last seen)",
+            "cmd": "hermesm ai [--json] [--no-remote] [--watch N]",
+            "handler": local_ai_status_menu,
         },
     ]
     run_menu("Hermes Menu", items)
