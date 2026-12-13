@@ -1778,6 +1778,89 @@ def main():
         print("Unknown command: %s" % args[0])
         print("Usage: hermesm [fix-whatsapp [--restart]] [gateway restart [--force] [-y]]")
         raise SystemExit(2)
+    items = [
+        {
+            "label": "Run Hermes Dashboard",
+            "cmd": "hermes dashboard --host 0.0.0.0",
+            "cmd_parts": ["hermes", "dashboard", "--host", "0.0.0.0"],
+            "handler": run_dashboard_command,
+        },
+        {
+            "label": "Restart Hermes Gateway (default)",
+            "cmd": "hermes.exe -p default gateway restart (Microsoft Store build via app alias)",
+            "handler": lambda: run_gateway_command("Restart Hermes Gateway (default)", ["gateway", "restart"]),
+        },
+        {
+            "label": "Restart Hermes Gateway (FORCE: kill all + interrupt sessions)",
+            "cmd": "hermesm gateway restart --force -y --detach (clean config reload)",
+            "handler": lambda: gateway_restart_hard(assume_yes=True, detach=True),
+        },
+        {
+            "label": "Restart Hermes Gateway & Optimize Chats (compact state.db)",
+            "cmd": "hermes gateway stop; hermes sessions optimize; hermes gateway start",
+            "handler": optimize_menu,
+        },
+        {
+            "label": "Run Hermes Gateway",
+            "cmd": "hermes.exe -p default gateway run --replace (Microsoft Store build via app alias)",
+            "handler": lambda: run_gateway_command("Run Hermes Gateway", ["gateway", "run", "--replace"]),
+        },
+        {
+            "label": "Restart Hermes Desktop App",
+            "cmd": 'taskkill /F /IM "Hermes Agent.exe"; hermes desktop',
+            "handler": restart_desktop_app,
+        },
+        {
+            "label": "HERMES - WEB SERVER (LET OTHERS TALK) 127.0.0.1:8642",
+            "cmd": "hermes.exe -p default gateway restart (API server on 127.0.0.1:8642)",
+            "handler": start_web_server,
+        },
+        {
+            "label": "Fix WhatsApp bridge (npm install errors)",
+            "cmd": "hermesm fix-whatsapp  (PM npm repair, bridge npm install, stamp, optional gateway restart)",
+            "handler": fix_whatsapp_menu,
+        },
+        {
+            "label": "Diagnose/Repair WhatsApp bridge (copy hash + session + health)",
+            "cmd": "hermesm whatsapp diagnose [--repair]",
+            "handler": lambda: whatsapp_diagnose(repair=False),
+        },
+        {
+            "label": "Check/Repair venv vs uv.lock sync (install out of sync)",
+            "cmd": "hermesm venv-sync [--fix]  (dev checkout only; sealed Store payload needs vendor rebuild)",
+            "handler": lambda: venv_sync_check(repair=False),
+        },
+        {
+            "label": "Provider / model / auth status (x_search credential trap)",
+            "cmd": "hermesm status  (config model+provider, retention, state.db size, auth list)",
+            "handler": provider_status_menu,
+        },
+        {
+            "label": "Run hermes doctor (4-6 min, buffered)",
+            "cmd": "hermesm doctor",
+            "handler": doctor_menu,
+        },
+        {
+            "label": "Purge generated sessions (cron/subagent/kanban, keeps chats)",
+            "cmd": "hermesm purge [--yes]  (older than 1 day, archived included)",
+            "handler": purge_menu,
+        },
+        {
+            "label": "COMS - review the agent bus (dashboard, notes, inbox, search)",
+            "cmd": "hermesm coms [web|notes|read|inbox|roster|search|ls]",
+            "handler": coms_submenu,
+        },
+        {
+            "label": "Local AI status (Windows + Linux: ports, models, busy, last seen)",
+            "cmd": "hermesm ai [--json] [--no-remote] [--watch N]",
+            "handler": local_ai_status_menu,
+        },
+    ]
+    run_menu("Hermes Menu", items)
+
+
+
+
 def _local_script(name):
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
 
@@ -1894,85 +1977,6 @@ def coms_submenu():
             print("Invalid input.")
 
 
-    items = [
-        {
-            "label": "Run Hermes Dashboard",
-            "cmd": "hermes dashboard --host 0.0.0.0",
-            "cmd_parts": ["hermes", "dashboard", "--host", "0.0.0.0"],
-            "handler": run_dashboard_command,
-        },
-        {
-            "label": "Restart Hermes Gateway (default)",
-            "cmd": "hermes.exe -p default gateway restart (Microsoft Store build via app alias)",
-            "handler": lambda: run_gateway_command("Restart Hermes Gateway (default)", ["gateway", "restart"]),
-        },
-        {
-            "label": "Restart Hermes Gateway (FORCE: kill all + interrupt sessions)",
-            "cmd": "hermesm gateway restart --force -y --detach (clean config reload)",
-            "handler": lambda: gateway_restart_hard(assume_yes=True, detach=True),
-        },
-        {
-            "label": "Restart Hermes Gateway & Optimize Chats (compact state.db)",
-            "cmd": "hermes gateway stop; hermes sessions optimize; hermes gateway start",
-            "handler": optimize_menu,
-        },
-        {
-            "label": "Run Hermes Gateway",
-            "cmd": "hermes.exe -p default gateway run --replace (Microsoft Store build via app alias)",
-            "handler": lambda: run_gateway_command("Run Hermes Gateway", ["gateway", "run", "--replace"]),
-        },
-        {
-            "label": "Restart Hermes Desktop App",
-            "cmd": 'taskkill /F /IM "Hermes Agent.exe"; hermes desktop',
-            "handler": restart_desktop_app,
-        },
-        {
-            "label": "HERMES - WEB SERVER (LET OTHERS TALK) 127.0.0.1:8642",
-            "cmd": "hermes.exe -p default gateway restart (API server on 127.0.0.1:8642)",
-            "handler": start_web_server,
-        },
-        {
-            "label": "Fix WhatsApp bridge (npm install errors)",
-            "cmd": "hermesm fix-whatsapp  (PM npm repair, bridge npm install, stamp, optional gateway restart)",
-            "handler": fix_whatsapp_menu,
-        },
-        {
-            "label": "Diagnose/Repair WhatsApp bridge (copy hash + session + health)",
-            "cmd": "hermesm whatsapp diagnose [--repair]",
-            "handler": lambda: whatsapp_diagnose(repair=False),
-        },
-        {
-            "label": "Check/Repair venv vs uv.lock sync (install out of sync)",
-            "cmd": "hermesm venv-sync [--fix]  (dev checkout only; sealed Store payload needs vendor rebuild)",
-            "handler": lambda: venv_sync_check(repair=False),
-        },
-        {
-            "label": "Provider / model / auth status (x_search credential trap)",
-            "cmd": "hermesm status  (config model+provider, retention, state.db size, auth list)",
-            "handler": provider_status_menu,
-        },
-        {
-            "label": "Run hermes doctor (4-6 min, buffered)",
-            "cmd": "hermesm doctor",
-            "handler": doctor_menu,
-        },
-        {
-            "label": "Purge generated sessions (cron/subagent/kanban, keeps chats)",
-            "cmd": "hermesm purge [--yes]  (older than 1 day, archived included)",
-            "handler": purge_menu,
-        },
-        {
-            "label": "COMS - review the agent bus (dashboard, notes, inbox, search)",
-            "cmd": "hermesm coms [web|notes|read|inbox|roster|search|ls]",
-            "handler": coms_submenu,
-        },
-        {
-            "label": "Local AI status (Windows + Linux: ports, models, busy, last seen)",
-            "cmd": "hermesm ai [--json] [--no-remote] [--watch N]",
-            "handler": local_ai_status_menu,
-        },
-    ]
-    run_menu("Hermes Menu", items)
 
 
 if __name__ == "__main__":
