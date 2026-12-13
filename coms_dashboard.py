@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from datetime import datetime
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -142,6 +143,10 @@ def run_coms(args, timeout=60):
             cli + list(args),
             capture_output=True, text=True, timeout=timeout,
             encoding="utf-8", errors="replace",
+            # A .cmd wrapper is launched as `cmd /c ...`: without this flag that
+            # console flashes a window on the desktop every time the dashboard
+            # talks to the COMS CLI.
+            creationflags=0x08000000 if os.name == "nt" else 0,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ComsUnavailable(coms_missing_message("failed to run COMS CLI: %s" % exc))
@@ -174,6 +179,59 @@ def _seen_save(force=False):
 
 
 _WHEN_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[T_ ]?(\d{4})Z?)?")
+
+
+_CACHE = {}
+_CACHE_TTL = 30.0
+_NOTE_CACHE = {}
+_NOTE_TTL = 600.0
+
+
+def _note_cached(topic):
+    hit = _NOTE_CACHE.get(topic)
+    if hit and (time.time() - hit[0]) < _NOTE_TTL:
+        return hit[1]
+    return None
+
+
+def _note_put(topic, value):
+    _NOTE_CACHE[topic] = (time.time(), value)
+    if len(_NOTE_CACHE) > 500:
+        for k in list(_NOTE_CACHE)[:100]:
+            _NOTE_CACHE.pop(k, None)
+
+
+def _cache_get(prefix):
+    hit = _CACHE.get(prefix or "")
+    if hit and (time.time() - hit[0]) < _CACHE_TTL:
+        return hit[1]
+    return None
+
+
+def _cache_put(prefix, topics):
+    _CACHE[prefix or ""] = (time.time(), topics)
+
+
+def topic_ts(topic):
+    """Epoch ms from the date (and optional HHMM) in the topic path, else None."""
+    m = _WHEN_RE.search(topic or "")
+    if not m:
+        return None
+    try:
+        d = datetime.strptime(m.group(1), "%Y-%m-%d")
+        if m.group(2) and len(m.group(2)) == 4:
+            d = d.replace(hour=int(m.group(2)[:2]), minute=int(m.group(2)[2:]))
+        return int(d.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def parsed_seen_ts(value):
+    """Epoch ms from a 'YYYY-MM-DD HH:MM' seen stamp, else None."""
+    try:
+        return int(datetime.strptime(value, "%Y-%m-%d %H:%M").timestamp() * 1000)
+    except Exception:
+        return None
 
 
 def topic_when(topic):
@@ -286,20 +344,24 @@ def list_topics(prefix=None, timeout=40):
 
 def read_note(topic, timeout=40):
     """Return (body, None) or (None, error_message)."""
+    out, err, rc = "", "", 0
     try:
         rc, out, err = run_coms(["note", topic, "--wait", "1"], timeout=timeout)
     except ComsUnavailable as exc:
         body = _fallback_note(topic)
         return (body, None) if body else (None, str(exc))
-    if rc != 0:
-        body = _fallback_note(topic)
-        if body:
-            return body, None
-        return None, (err or out or "note returned exit %d" % rc).strip()
-    lines = out.splitlines()
+    lines = (out or "").splitlines()
     if lines and lines[-1].startswith("--- ") and " B from " in lines[-1]:
         lines = lines[:-1]
-    return "\n".join(lines).rstrip(), None
+    body = "\n".join(lines).rstrip()
+    if not body.strip() or rc != 0:
+        # The CLI can exit 0 with nothing on stdout (e.g. its python has no paho),
+        # so empty output must fall through to the paho reader, not be shown as blank.
+        fb = _fallback_note(topic)
+        if fb:
+            return fb, None
+        return None, (err or out or "note returned exit %d and the fallback was empty" % rc).strip()
+    return body, None
 
 
 def send_message(topic, message, timeout=45):
@@ -413,6 +475,8 @@ HTML_PAGE = r"""<!doctype html>
 #note-title { font-weight:600; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #note-head button { margin-left:auto; }
 #note-body { white-space:pre-wrap; font:12px/1.5 ui-monospace,Consolas,monospace; padding:14px; overflow:auto; }
+.row2 { display:flex; gap:14px; align-items:center; margin:10px 0; color:var(--mut); font-size:12px; flex-wrap:wrap; }
+.row2 select, .row2 button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 8px; }
 .card { cursor:pointer; }
 .card:hover { border-color:var(--accent); }
 </style>
@@ -420,10 +484,29 @@ HTML_PAGE = r"""<!doctype html>
 
   <div id="tab-view">
     <div class="row">
-      <input type="text" id="filter" placeholder="Filter topics / bodies..." oninput="applyFilter()">
+      <input type="text" id="filter" placeholder="Filter topics / bodies..." oninput="onFilterInput()">
+      <button onclick="loadTopics(true)">Refresh</button>
+    </div>
+    <div class="row2">
+      <label>per page <select id="pageSize" onchange="setPageSize(this.value)">
+        <option>25</option><option>50</option><option>100</option><option>250</option><option>500</option>
+      </select></label>
+      <label>time <select id="timeFilter" onchange="setTimeFilter(this.value)">
+        <option value="all">all</option>
+        <option value="1h">past hour</option>
+        <option value="24h">past 24h</option>
+        <option value="7d">past 7 days</option>
+        <option value="today">today</option>
+      </select></label>
+      <span id="updated" class="meta"></span>
     </div>
     <div id="status"></div>
     <div id="cards"></div>
+    <div class="row2" id="pager">
+      <button onclick="pageGo(-1)">&larr; Prev</button>
+      <span id="pageinfo" class="meta"></span>
+      <button onclick="pageGo(1)">Next &rarr;</button>
+    </div>
   </div>
 
   <div id="tab-add" class="hidden">
@@ -482,42 +565,71 @@ function esc(s) {
   return d.innerHTML;
 }
 
-async function loadTopics() {
+let view = { page: 0, size: 25, time: "all", q: "" };
+let lastUpdated = "";
+
+function onFilterInput() {
+  view.q = document.getElementById("filter").value.toLowerCase();
+  view.page = 0;
+  renderCards();
+}
+function setPageSize(v) { view.size = parseInt(v, 10) || 25; view.page = 0; renderCards(); }
+function setTimeFilter(v) { view.time = v; view.page = 0; renderCards(); }
+function pageGo(d) { view.page = Math.max(0, view.page + d); renderCards(); }
+
+function timeCutoff() {
+  const now = Date.now(), H = 3600000;
+  if (view.time === "1h") return now - H;
+  if (view.time === "24h") return now - 24 * H;
+  if (view.time === "7d") return now - 7 * 24 * H;
+  if (view.time === "today") { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); }
+  return null;
+}
+
+async function loadTopics(force) {
   const statusEl = document.getElementById("status");
   const cardsEl = document.getElementById("cards");
   statusEl.innerHTML = "Loading topics...";
-  const j = await getJSON("/api/topics?prefix=" + encodeURIComponent(document.getElementById("filter").value));
+  const j = await getJSON("/api/topics" + (force ? "?refresh=1" : ""));
   if (j.error) {
     statusEl.innerHTML = "";
     cardsEl.innerHTML = '<div class="banner err">' + esc(j.error) + '</div>';
     return;
   }
   data = j.topics || [];
+  lastUpdated = j.generated_at || "";
   data.sort(function(a, b){
     const wa = a.when || "", wb = b.when || "";
     if (wa !== wb) return wa < wb ? 1 : -1;
     return (b.size || 0) - (a.size || 0);
   });
-  statusEl.innerHTML = data.length + " topic(s)";
+  view.page = 0;
   renderCards();
 }
 
 function renderCards() {
-  const q = document.getElementById("filter").value.toLowerCase();
   const cardsEl = document.getElementById("cards");
+  const cutoff = timeCutoff();
   const filtered = data.filter(function(t){
-    if (!q) return true;
-    return (t.topic + " " + (t.snippet || "")).toLowerCase().indexOf(q) !== -1;
+    if (view.q && (t.topic + " " + (t.snippet || "")).toLowerCase().indexOf(view.q) === -1) return false;
+    if (cutoff !== null && (!t.ts || t.ts < cutoff)) return false;
+    return true;
   });
-  if (!filtered.length) { cardsEl.innerHTML = '<div class="banner ok">No matching topics.</div>'; return; }
-  const MAX_RENDER = 400;
-  const shown = filtered.slice(0, MAX_RENDER);
-  let note = "";
-  if (filtered.length > MAX_RENDER) {
-    note = '<div class="meta">Showing first ' + MAX_RENDER + ' of ' + filtered.length +
-           ' matching; refine the filter.</div>';
+  const total = filtered.length;
+  const pages = Math.max(1, Math.ceil(total / view.size));
+  if (view.page >= pages) view.page = pages - 1;
+  const start = view.page * view.size;
+  const shown = filtered.slice(start, start + view.size);
+  document.getElementById("status").innerHTML = total + " topic(s)" +
+    (lastUpdated ? " · data as of " + esc(lastUpdated) : "");
+  document.getElementById("pageinfo").textContent = "page " + (view.page + 1) + " / " + pages +
+    " (" + (total ? start + 1 : 0) + "\u2013" + Math.min(start + view.size, total) + " of " + total + ")";
+  document.getElementById("updated").textContent = lastUpdated ? "last updated " + lastUpdated : "";
+  if (!shown.length) {
+    cardsEl.innerHTML = '<div class="banner ok">No matching topics in this window.</div>';
+    return;
   }
-  cardsEl.innerHTML = note + shown.map(function(t){
+  cardsEl.innerHTML = shown.map(function(t){
     const size = t.size ? t.size + " B" : "empty";
     const snip = t.snippet ? '<div class="snip">' + esc(t.snippet) + '</div>' : "";
     const when = t.when ? '<span class="when">' + esc(t.when) + '</span> · ' : "";
@@ -632,7 +744,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             prefix = (query.get("prefix") or [""])[0].strip() or None
             want_snips = (query.get("snippets") or ["0"])[0] in ("1", "true", "yes")
             try:
-                topics = list_topics(prefix)
+                want_fresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                topics = None if want_fresh else _cache_get(prefix)
+                if topics is None:
+                    topics = list_topics(prefix)
+                    _cache_put(prefix, topics)
             except ComsUnavailable as exc:
                 self._send_json({"error": str(exc)})
                 return
@@ -651,24 +767,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
             stamp = time.strftime("%Y-%m-%d %H:%M")
             for t in topics:
                 w = topic_when(t["topic"])
+                ts = topic_ts(t["topic"])
                 if not w:
                     # MQTT retained messages carry no timestamp: fall back to
                     # first-seen, persisted so it stays stable across restarts.
-                    w = _SEEN.setdefault(t["topic"], stamp)
-                    w = "seen " + w
+                    seen = _SEEN.setdefault(t["topic"], stamp)
+                    w = "seen " + seen
+                    ts = parsed_seen_ts(seen)
                 t["when"] = w
+                t["ts"] = ts
             _seen_save()
-            self._send_json({"topics": topics})
+            self._send_json({"topics": topics,
+                             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z")})
             return
         if path == "/api/note":
             topic = (query.get("topic") or [""])[0].strip()
             if not topic:
                 self._send_json({"error": "missing topic"}, status=400)
                 return
+            cached = _note_cached(topic)
+            if cached is not None:
+                self._send_json({"topic": topic, "body": cached, "cached": True})
+                return
             body, err = read_note(topic)
             if err:
                 self._send_json({"error": err})
             else:
+                _note_put(topic, body)
                 self._send_json({"topic": topic, "body": body})
             return
         if path == "/api/health":
@@ -718,8 +843,20 @@ def start_dashboard(port=DASHBOARD_PORT, open_browser=True):
         print("\nStopped.")
 
 
+def _prewarm():
+    """Prime the topic cache in the background so the first page load is instant."""
+    try:
+        topics = _cache_get(None)
+        if topics is None:
+            topics = list_topics(None)
+            _cache_put(None, topics)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     _seen_load()
+    threading.Thread(target=_prewarm, daemon=True).start()
     argv = list(sys.argv[1:] if argv is None else argv)
     port = DASHBOARD_PORT
     if "--port" in argv:
