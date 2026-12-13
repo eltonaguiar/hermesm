@@ -1321,6 +1321,11 @@ def main():
         if command in ("disk", "disk-report", "space"):
             forwarded = [a for a in args[1:] if a.startswith("--") or a.replace(".", "").isdigit()]
             raise SystemExit(run_disk_report(forwarded, pause=False))
+        if command in ("ai", "ai-status", "local-ai", "models"):
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "maintenance", "ai_status.py")
+            forwarded = [x for x in args[1:] if x.startswith("--") or x.isdigit()]
+            raise SystemExit(subprocess.run([sys.executable, script] + forwarded).returncode)
         if command in ("maintenance", "maint"):
             purge_days = 0
             if "--purge-days" in args:
