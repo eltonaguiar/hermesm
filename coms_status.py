@@ -54,7 +54,8 @@ def ensure_paho():
     clean["COMSS_REEXEC"] = "1"
     for cand in PY_CANDIDATES:
         if os.path.exists(cand):
-            raise SystemExit(subprocess.call([cand, os.path.abspath(__file__)] + sys.argv[1:], env=clean))
+            raise SystemExit(subprocess.call([cand, os.path.abspath(__file__)] + sys.argv[1:], env=clean,
+                                              creationflags=0x08000000))
     print("paho-mqtt missing. Install with: python -m pip install paho-mqtt", file=sys.stderr)
     raise SystemExit(2)
 

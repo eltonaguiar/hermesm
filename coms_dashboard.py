@@ -11,11 +11,13 @@ subprocess, urllib.parse, webbrowser, threading, socket.
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
@@ -148,6 +150,44 @@ def run_coms(args, timeout=60):
 
 # --- COMS operations ----------------------------------------------------------
 
+_SEEN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".coms_seen.json")
+_SEEN = {}
+_SEEN_LAST_SAVE = [0.0]
+
+
+def _seen_load():
+    try:
+        _SEEN.update(json.load(open(_SEEN_PATH, encoding="utf-8")))
+    except Exception:
+        pass
+
+
+def _seen_save(force=False):
+    now = time.time()
+    if not force and now - _SEEN_LAST_SAVE[0] < 60:
+        return
+    try:
+        json.dump(_SEEN, open(_SEEN_PATH, "w", encoding="utf-8"))
+        _SEEN_LAST_SAVE[0] = now
+    except Exception:
+        pass
+
+
+_WHEN_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[T_ ]?(\d{4})Z?)?")
+
+
+def topic_when(topic):
+    """Best-effort timestamp from the topic path: 2026-12-13 -> '2026-12-13',
+    plus HH:MM when the topic carries a compact time like 20261213T1645Z."""
+    m = _WHEN_RE.search(topic or "")
+    if not m:
+        return ""
+    day, hhmm = m.group(1), m.group(2)
+    if hhmm and len(hhmm) == 4:
+        return "%s %s:%s" % (day, hhmm[:2], hhmm[2:])
+    return day
+
+
 def _status_script():
     """Path to coms_status.py (paho-backed), which works when the COMS CLI can't
     find a python with paho. Same directory first, then the home-dir copy."""
@@ -178,7 +218,8 @@ def _fallback(prefix, wait=6):
     try:
         r = subprocess.run([_status_python(), script, "ls", prefix or "#",
                             "--wait", str(wait), "--json"],
-                           capture_output=True, text=True, timeout=wait + 40, env=env)
+                           capture_output=True, text=True, timeout=wait + 40, env=env,
+                           creationflags=0x08000000)
         rows = json.loads((r.stdout or "[]").strip() or "[]")
         return [(x["topic"], int(x.get("size") or 0)) for x in rows]
     except Exception:
@@ -193,7 +234,8 @@ def _fallback_note(topic, wait=5):
            if k.upper() not in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV")}
     try:
         r = subprocess.run([_status_python(), script, "read", topic, "--wait", str(wait), "--json"],
-                           capture_output=True, text=True, timeout=wait + 40, env=env)
+                           capture_output=True, text=True, timeout=wait + 40, env=env,
+                           creationflags=0x08000000)
         d = json.loads((r.stdout or "{}").strip() or "{}")
         return next(iter(d.values())) if d else None
     except Exception:
@@ -367,6 +409,7 @@ HTML_PAGE = r"""<!doctype html>
 #note-modal.hidden { display:none; }
 #note-panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; width:min(1100px,92vw); max-height:84vh; display:flex; flex-direction:column; }
 #note-head { display:flex; gap:12px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); }
+.when { color:var(--accent); font-variant-numeric:tabular-nums; }
 #note-title { font-weight:600; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #note-head button { margin-left:auto; }
 #note-body { white-space:pre-wrap; font:12px/1.5 ui-monospace,Consolas,monospace; padding:14px; overflow:auto; }
@@ -450,6 +493,11 @@ async function loadTopics() {
     return;
   }
   data = j.topics || [];
+  data.sort(function(a, b){
+    const wa = a.when || "", wb = b.when || "";
+    if (wa !== wb) return wa < wb ? 1 : -1;
+    return (b.size || 0) - (a.size || 0);
+  });
   statusEl.innerHTML = data.length + " topic(s)";
   renderCards();
 }
@@ -472,8 +520,9 @@ function renderCards() {
   cardsEl.innerHTML = note + shown.map(function(t){
     const size = t.size ? t.size + " B" : "empty";
     const snip = t.snippet ? '<div class="snip">' + esc(t.snippet) + '</div>' : "";
+    const when = t.when ? '<span class="when">' + esc(t.when) + '</span> · ' : "";
     return '<div class="card" onclick="openNote(this)" data-topic="' + esc(t.topic) + '"><div class="topic">' + esc(t.topic) + '</div>' +
-           '<div class="meta">' + size + (t.error ? " · " + esc(t.error) : "") + '</div>' + snip + '</div>';
+           '<div class="meta">' + when + size + (t.error ? " · " + esc(t.error) : "") + '</div>' + snip + '</div>';
   }).join("");
 }
 
@@ -595,6 +644,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if want_snips:
                 with ThreadPoolExecutor(max_workers=6) as ex:
                     list(ex.map(_with_snippet, topics[:8]))
+            stamp = time.strftime("%Y-%m-%d %H:%M")
+            for t in topics:
+                w = topic_when(t["topic"])
+                if not w:
+                    # MQTT retained messages carry no timestamp: fall back to
+                    # first-seen, persisted so it stays stable across restarts.
+                    w = _SEEN.setdefault(t["topic"], stamp)
+                    w = "seen " + w
+                t["when"] = w
+            _seen_save()
             self._send_json({"topics": topics})
             return
         if path == "/api/note":
@@ -656,6 +715,7 @@ def start_dashboard(port=DASHBOARD_PORT, open_browser=True):
 
 
 def main(argv=None):
+    _seen_load()
     argv = list(sys.argv[1:] if argv is None else argv)
     port = DASHBOARD_PORT
     if "--port" in argv:

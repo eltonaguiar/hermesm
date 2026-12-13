@@ -1914,7 +1914,8 @@ def coms_dashboard_menu():
     print("Starting on http://127.0.0.1:8787/  (close this window or Ctrl+C to stop)")
     try:
         subprocess.Popen([sys.executable, script],
-                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                         creationflags=0x08000000 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     except Exception as exc:
         print("failed to start: %s" % exc)
         input("\nPress Enter to return to menu...")
