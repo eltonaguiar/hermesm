@@ -186,6 +186,20 @@ def _minus_keepalive(expires_iso: str, keep_alive_s: int = 300):
         return None
 
 
+def format_est(value):
+    """Format an offset-aware ISO timestamp for the human-readable display."""
+    from datetime import datetime, timedelta, timezone
+    if not value:
+        return "unknown"
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return f"{value} (timezone unknown)"
+        return dt.astimezone(timezone(timedelta(hours=-5))).strftime("%Y-%m-%d %H:%M:%S EST")
+    except (TypeError, ValueError):
+        return f"{value} (unrecognized timestamp)"
+
+
 # ---------------------------------------------------------------- linux
 REMOTE_PS = r"""
 echo "HOST=$(hostname)"
@@ -276,65 +290,112 @@ def main(argv=None) -> int:
         print(json.dumps(data, indent=1, default=str))
         return 0
 
-    print("LOCAL AI STATUS  " + now)
+    print("LOCAL AI STATUS   " + format_est(now))
+    print("=" * 66)
 
-    def block(rep, title):
-        print(f"\n{title}")
-        if rep is None:
-            print("  (skipped)"); return
-        if not rep.get("reachable", True):
-            print(f"  unreachable: {rep.get('error')}"); return
-        if title.startswith("WINDOWS"):
-            for p in rep["probes"]:
-                if not p["up"]:
-                    print(f"  {p['name']:<9} down      {p['base_url']}")
-                    continue
-                d = p["detail"] or {}
-                extra = ""
-                if p["name"] == "basalt":
-                    extra = f"model={d.get('model')} loaded={d.get('loaded')} ctx={d.get('ctx')}"
-                elif p["name"] == "ollama":
-                    nm = ", ".join(m["name"] for m in d.get("loaded") or []) or "none"
-                    extra = f"loaded: {nm}"
-                else:
-                    extra = "models: " + (", ".join(d.get("models") or []) or "n/a")
-                print(f"  {p['name']:<9} up        {p['base_url']:<28} {extra}")
-            g = rep.get("gpu") or {}
-            if g.get("available"):
-                f0 = g.get("first") or {}
-                print(f"  gpu       {f0.get('name')}  util {g.get('util_max')}%  power {g.get('power_max')}W  "
-                      f"mem {f0.get('mem_used_mb')}/{f0.get('mem_total_mb')} MB")
-                for pr in g.get("compute_apps") or []:
-                    print(f"            pid {pr['pid']} {pr['process']}  {pr['mem_mb']} MB")
-        else:
-            print(f"  host {rep.get('host')}  load {rep.get('load')}")
-            for p in rep.get("ports") or []:
-                if p["http"] != "000":
-                    print(f"  port {p['port']:<6} http {p['http']}")
-            g = rep.get("gpu") or {}
-            if g.get("name"):
-                print(f"  gpu       {g.get('name')}  util {g.get('util_pct')}%  power {g.get('power_w')}W")
-            for m in rep.get("ollama_loaded") or []:
-                print(f"  ollama    {m['name']}  {m['size_gb']}GB ({m['vram_gb']}GB VRAM) until {m['expires_at']}")
-        print(f"  VERDICT   {'BUSY - something is running' if rep.get('busy') else 'IDLE'}")
+    def gb(mb):
+        return "%.1f GB" % (float(mb) / 1024.0)
 
-    block(win, "WINDOWS (this box)")
-    block(lin, f"LINUX ({REMOTE_HOST.split('@')[-1]})")
+    # ---------------- WINDOWS ----------------
+    print("\nWINDOWS - this machine")
+    g = win.get("gpu") or {}
+    f0 = g.get("first") or {}
+    util = g.get("util_max")
+    pw = g.get("power_max")
 
-    print("\nLAST SEEN")
+    live = [p for p in win["probes"] if p["up"]]
+    dead = [p for p in win["probes"] if not p["up"]]
+
+    if live:
+        for p in live:
+            d = p["detail"] or {}
+            if p["name"] == "basalt":
+                state = "LOADING" if d.get("loading") else ("READY" if d.get("loaded") else "RUNNING, model not loaded")
+                print("  Basalt engine      up      %s" % p["base_url"])
+                print("    model in memory  %s   (%s token context)" % (d.get("model"), "{:,}".format(d.get("ctx") or 0)))
+                print("    state            %s  - answering requests on demand" % state)
+                print("    how to call it   OpenAI-compatible API: %s/v1   model name: %s"
+                      % (p["base_url"], d.get("model")))
+            elif p["name"] == "ollama":
+                loaded = d.get("loaded") or []
+                print("  Ollama             up      %s" % p["base_url"])
+                if not loaded:
+                    print("    no model loaded  - the first request will load one (slow first reply)")
+                for m in loaded:
+                    spill = m["size_gb"] - m["vram_gb"]
+                    where = "all of it on the GPU" if spill < 0.15 else ("%.1f GB on GPU, %.1f GB in system RAM" % (m["vram_gb"], spill))
+                    print("    model in memory  %s   %s  (%s)" % (m["name"], "%.2f GB" % m["size_gb"], where))
+                    print("    keeps itself     warm until %s, then unloads" % format_est(m.get("expires_at")))
+                    print("                     = 5 min after its last request; any new request resets that clock")
+            else:
+                print("  %-18s up      %s" % (p["name"], p["base_url"]))
+                print("    models           %s" % (", ".join(d.get("models") or []) or "none reported"))
+    if dead:
+        print("  not running       " + ", ".join("%s (%s)" % (p["name"], p["base_url"]) for p in dead))
+
+    if g.get("available"):
+        print("  GPU %-14s %d%% busy  .  %d W  .  %s of %s in use"
+              % (f0.get("name", ""), int(util or 0), int(pw or 0),
+                 gb(f0.get("mem_used_mb") or 0), gb(f0.get("mem_total_mb") or 0)))
+        for pr in g.get("compute_apps") or []:
+            print("    holding memory   %s (pid %s)  %s" % (pr["process"], pr["pid"], gb(pr["mem_mb"])))
+        print("    idle is ~25 W; above ~60 W a model is actually computing")
+    print("  ANSWER           " + ("BUSY - a model is generating right now" if win.get("busy")
+                                      else "IDLE - nothing is generating right now"))
+
+    # ---------------- LINUX ----------------
+    print("\nLINUX - %s" % REMOTE_HOST.split("@")[-1])
+    if lin is None:
+        print("  (skipped with --no-remote)")
+    elif not lin.get("reachable", True):
+        print("  unreachable: %s" % (lin.get("error") or "no route"))
+    else:
+        print("  host %s   load %s   (load = processes waiting; 1.5 on this box is light)"
+              % (lin.get("host"), lin.get("load")))
+        ports = {p["port"]: p["http"] for p in lin.get("ports") or []}
+        print("  Ollama             %s  http://%s:11434" % ("up" if ports.get(11434) == "200" else "down",
+                                                           REMOTE_HOST.split("@")[-1]))
+        if ports.get(8801) == "200":
+            print("  OpenMausBot        up  http://%s:8801" % REMOTE_HOST.split("@")[-1])
+        for m in lin.get("ollama_loaded") or []:
+            spill = m["size_gb"] - m["vram_gb"]
+            where = "all on GPU" if spill < 0.15 else ("%.1f GB GPU + %.1f GB RAM" % (m["vram_gb"], spill))
+            print("    model in memory  %-16s %.2f GB  (%s)" % (m["name"], m["size_gb"], where))
+            print("    keeps itself     warm until %s, then unloads (5 min after last request)"
+                  % format_est(m.get("expires_at")))
+        lg = lin.get("gpu") or {}
+        if lg.get("name"):
+            print("  GPU %-14s %d%% busy  .  %.0f W" % (lg["name"], int(lg.get("util_pct") or 0), float(lg.get("power_w") or 0)))
+        print("  ANSWER           " + ("BUSY - a model is generating" if lin.get("busy")
+                                        else "IDLE - nothing is generating"))
+
+    # ---------------- LAST ACTIVITY ----------------
+    print("\nLAST ACTIVITY  (this is the closest thing to a \"recently used\" record)")
     for tag in ("windows", "linux"):
         s = st.get(tag) or {}
         if s.get("last_busy"):
-            print(f"  {tag:<8} busy at {s['last_busy']}   (checked {s.get('last_check')})")
+            print("  %-8s a model was last seen working at %s" % (tag, format_est(s["last_busy"])))
         elif s.get("last_check"):
-            print(f"  {tag:<8} no busy observation yet   (checked {s.get('last_check')})")
+            print("  %-8s no work seen yet (last checked %s)" % (tag, format_est(s["last_check"])))
     hints = {}
     for rep in (win, lin):
         if rep and rep.get("reachable", True):
             hints.update(rep.get("last_used_hints") or {})
     for k, v in hints.items():
         if v:
-            print(f"  {k}  last request ~{v}")
+            print("  %-34s last request about %s" % (k, format_est(v)))
+
+    print("""
+WHAT THE NUMBERS MEAN
+  GPU % busy     share of the last second the GPU spent computing. 0-5% = idling.
+  Power         watts drawn. Idle on this box is ~25 W; a loaded model runs 60-140 W.
+  VRAM          video memory in use. A model that does not fit spills into system RAM,
+                which is much slower - that is why "GB in RAM" matters.
+  "warm until"  Ollama keeps a model in memory for 5 minutes after the last request,
+                then frees it. The time shown is when it would unload if nothing else
+                happens; each new request pushes it 5 minutes further out.
+  ANSWER        IDLE means reachable but not generating. BUSY means it is working now.""")
+
     return 0
 
 

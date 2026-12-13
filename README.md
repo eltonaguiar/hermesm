@@ -134,6 +134,14 @@ Two menu entries were added, plus matching CLI verbs:
   llama.cpp :8081) and on the Linux box over SSH (ports, Ollama loaded models), the GPU
   utilisation/power, a BUSY/IDLE verdict, and a "last seen busy" timestamp per host.
 
+The dashboard shows 25 topics per page by default with a per-page selector (25/50/100/250/500),
+a pager, and a time-window filter (past hour / past 24h / past 7 days / today). Every card
+carries a timestamp — parsed from the topic path when it has a date, otherwise a persisted
+first-seen stamp, because MQTT retained messages carry no timestamp of their own — and the
+header shows `last updated <YYYY-MM-DD HH:MM:SS> Eastern Standard Time`. Topic lists are
+cached for 30 s and pre-warmed at startup (cold sweep ~8.6 s, cached 0.03 s); note bodies are
+cached for 10 minutes.
+
 `hermesm coms web` starts `coms_dashboard.py` on `127.0.0.1:8787`; plain `hermesm coms`
 prints a summary, and `coms-topics` / `coms-note <topic>` / `coms-check` are aliases for
 the same viewer.
