@@ -1746,6 +1746,18 @@ def main():
                 raise SystemExit(subprocess.run([sys.executable, script]).returncode)
             script = os.path.join(here, "coms_status.py")
             raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
+        if command in ("freeze", "freezeman", "freeze-watch", "freezewatch"):
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance", "freeze_status.py")
+            sub = [x for x in args[1:]]
+            if not sub:
+                sub = ["status"]
+            if sub[0].lower() in ("check", "state", "show"):
+                sub[0] = "status"
+            if sub[0].lower() in ("on", "run", "begin"):
+                sub[0] = "start"
+            if sub[0].lower() in ("off", "halt"):
+                sub[0] = "stop"
+            raise SystemExit(subprocess.run([sys.executable, script] + sub).returncode)
         if command in ("ai", "ai-status", "local-ai", "models"):
             script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_status.py")
             forwarded = [x for x in args[1:] if x.startswith("--") or x.isdigit()]
@@ -1772,6 +1784,8 @@ def main():
             print("  status                 active model/provider, retention, state.db size, auth list")
             print("  doctor                 run hermes doctor (4-6 min, buffered output)")
             print("  purge [--yes]          delete cron/subagent/kanban sessions >1 day (keeps chats)")
+            print("  freeze [start|stop|status]  control the FreezeWatch perf collector")
+            print("                         and show the collector + snapshot task state")
             print("  patch-mini [--dry-run] [--verify]  patch local mini-swe-agent so lone")
             print("                         UTF-16 surrogates do not crash it (issue #1116)")
             print("  optimize [-y]           stop the gateway, compact state.db")
@@ -1860,6 +1874,11 @@ def main():
             "handler": local_ai_status_menu,
         },
         {
+            "label": "FreezeWatch - start / stop / status the freeze monitor",
+            "cmd": "hermesm freeze [start|stop|status]  (PDH collector FreezeWatch + snapshot task)",
+            "handler": freeze_menu,
+        },
+        {
             "label": "Patch local mini-swe-agent (lone-surrogate crash, issue #1116)",
             "cmd": "hermesm patch-mini [--dry-run] [--verify]",
             "handler": mini_patch_menu,
@@ -1868,6 +1887,25 @@ def main():
     run_menu("Hermes Menu", items)
 
 
+
+
+def freeze_menu():
+    """FreezeWatch control submenu: status, start, stop."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance", "freeze_status.py")
+    while True:
+        print("\n-- FreezeWatch (freeze monitor) --")
+        choice = input("  [1] status   [2] start   [3] stop   [0] back: ").strip()
+        if choice == "0":
+            return
+        action = {"1": "status", "2": "start", "3": "stop"}.get(choice)
+        if not action:
+            print("Invalid input.")
+            continue
+        try:
+            subprocess.run([sys.executable, script, action], timeout=60)
+        except Exception as exc:
+            print("failed to run freeze_status.py: %s" % exc)
+        input("\nPress Enter to return...")
 
 
 def patch_mini(rest):
