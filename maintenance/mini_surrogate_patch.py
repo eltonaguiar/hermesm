@@ -215,7 +215,7 @@ def patch(target: pathlib.Path | None = None, dry_run: bool = False) -> int:
     # 3) agents/default.py: save()
     p = sp / "agents" / "default.py"
     s = _read(p)
-    if MARK not in s:
+    if "clean_surrogates(json.dumps(" not in s:
         old = "from minisweagent.utils.serialize import recursive_merge"
         if old in s and "from minisweagent.utils.text import clean_surrogates" not in s:
             s, _ = _patch_one(p, s, old, "from minisweagent.utils.serialize import recursive_merge\nfrom minisweagent.utils.text import clean_surrogates", dry_run)
@@ -237,7 +237,7 @@ def patch(target: pathlib.Path | None = None, dry_run: bool = False) -> int:
     # 4) agents/interactive.py: console.print(content)
     p = sp / "agents" / "interactive.py"
     s = _read(p)
-    if MARK not in s:
+    if "clean_surrogates(content)" not in s:
         old = "from minisweagent.models.utils.content_string import get_content_string"
         if old in s and "from minisweagent.utils.text import clean_surrogates" not in s:
             s, _ = _patch_one(p, s, old, old + "\nfrom minisweagent.utils.text import clean_surrogates", dry_run)
@@ -252,7 +252,7 @@ def patch(target: pathlib.Path | None = None, dry_run: bool = False) -> int:
     # 5) agents/utils/prompt_user.py: lazy session (upstream 2.4.6 has no lazy class)
     p = sp / "agents" / "utils" / "prompt_user.py"
     s = _read(p)
-    if MARK not in s and "_LazyPromptSession" not in s:
+    if "_LazyPromptSession" not in s:
         if dry_run:
             print("would rewrite", p)
         else:
