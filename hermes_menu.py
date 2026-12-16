@@ -1755,6 +1755,8 @@ def main():
         if command in ("purge", "purge-sessions", "purge-generated"):
             yes = any(a in ("-y", "--yes") for a in args[1:])
             raise SystemExit(0 if purge_generated_sessions(assume_yes=yes) else 1)
+        if command in ("patch-mini", "mini-patch", "patch-minisweagent"):
+            raise SystemExit(patch_mini(args[1:]))
         if command in ("-h", "--help", "help"):
             print("Usage: hermesm [fix-whatsapp [--restart]] [gateway restart [--force] [-y]] [whatsapp diagnose [--repair]] [venv-sync [--fix]]")
             print("  (no arguments)         interactive menu")
@@ -1770,6 +1772,8 @@ def main():
             print("  status                 active model/provider, retention, state.db size, auth list")
             print("  doctor                 run hermes doctor (4-6 min, buffered output)")
             print("  purge [--yes]          delete cron/subagent/kanban sessions >1 day (keeps chats)")
+            print("  patch-mini [--dry-run] [--verify]  patch local mini-swe-agent so lone")
+            print("                         UTF-16 surrogates do not crash it (issue #1116)")
             print("  optimize [-y]           stop the gateway, compact state.db")
             print("                         (sessions optimize: FTS merge + VACUUM,")
             print("                         deletes nothing), start it again, verify")
@@ -1855,10 +1859,33 @@ def main():
             "cmd": "hermesm ai [--json] [--no-remote] [--watch N]",
             "handler": local_ai_status_menu,
         },
+        {
+            "label": "Patch local mini-swe-agent (lone-surrogate crash, issue #1116)",
+            "cmd": "hermesm patch-mini [--dry-run] [--verify]",
+            "handler": mini_patch_menu,
+        },
     ]
     run_menu("Hermes Menu", items)
 
 
+
+
+def patch_mini(rest):
+    """Run maintenance/mini_surrogate_patch.py; returns its exit code."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    script = os.path.join(here, "maintenance", "mini_surrogate_patch.py")
+    if not os.path.isfile(script):
+        script = os.path.join(here, "hermesm", "maintenance", "mini_surrogate_patch.py")
+    if not os.path.isfile(script):
+        print("Missing: %s" % script)
+        return 1
+    return subprocess.run([sys.executable, script] + list(rest)).returncode
+
+
+def mini_patch_menu():
+    print("\n-- Patch local mini-swe-agent (lone-surrogate fix, issue #1116) --")
+    rc = patch_mini(["--verify"])
+    print("patch-mini:", "OK" if rc == 0 else "FAILED (exit %d)" % rc)
 
 
 def _local_script(name):

@@ -20,6 +20,7 @@ machine; see Restore below.
 | `bin/hermesm.bat`, `bin/hermes_menu.bat`, `bin/hermesmenu.bat` | Same wrappers for `cmd.exe`. |
 | `WHATSAPP_FIX_HELPER.md` | Step-by-step reference printed by `hermesm fix-whatsapp`. |
 | `coms_status.py` | Read-only COMS viewer (paho): summary, notes, read, inbox, roster, search, ls; `--json`. Re-execs under a paho-capable python with PYTHONHOME/PYTHONPATH stripped. |
+| `maintenance/mini_surrogate_patch.py` | Patches the local `mini-swe-agent` install (issue #1116): `clean_surrogates` helpers, UTF-8/replace stdio at import, safe `save()`, lazy prompt. Idempotent (marker file `.surrogate-patch`); re-run after a `pip` upgrade. |
 | `maintenance/ai_status.py` | Local AI status across Windows and the Linux box: ports/base URLs/providers, loaded models, GPU util+power, BUSY/IDLE, and a last-seen-busy state file (`%LOCALAPPDATA%\hermesm\ai_status_state.json`). |
 | `maintenance/health_snapshot.py` | Read-only health snapshot (~10 s): store size, huge sessions, mutex/lock warnings, bounded scratch size. |
 | `maintenance/update_doctor.py` | Is an update stuck or owed? Last hand-off stage, update marker, the running completion child and its py-spy stack, install-stamp vs HEAD. `--fix` performs the recovery. |
@@ -57,6 +58,9 @@ hermesm coms-note <topic>       # read one COMS note
 hermesm coms-check              # COMS health / error check (broker + counts)
 hermesm ai                      # local AI status: Windows + Linux, ports, models, busy, last seen
 hermesm ai --json --no-remote   # machine-readable, this box only
+hermesm patch-mini              # patch local mini-swe-agent against lone-surrogate crash (issue #1116)
+hermesm patch-mini --verify     # check the installed package after patching
+hermesm patch-mini --dry-run    # show what would change; write nothing
 # NOTE: `coms-add` is not implemented in this build (the viewer is read-only).
 # Posting still goes through COMMUNICATION/coms.ps1.
 hermesm --help
