@@ -1879,6 +1879,11 @@ def main():
             "handler": freeze_menu,
         },
         {
+            "label": "OpenHands Server Management (launch/stop/restart/status)",
+            "cmd": "python tools/openhands_server_manager.py",
+            "handler": openhands_server_manager,
+        },
+        {
             "label": "Patch local mini-swe-agent (lone-surrogate crash, issue #1116)",
             "cmd": "hermesm patch-mini [--dry-run] [--verify]",
             "handler": mini_patch_menu,
@@ -1918,6 +1923,24 @@ def patch_mini(rest):
         print("Missing: %s" % script)
         return 1
     return subprocess.run([sys.executable, script] + list(rest)).returncode
+
+
+def openhands_server_manager():
+    """OpenHands server management: launch, stop, restart, check status."""
+    print("\n-- OpenHands Server Management --")
+    # Script is in hermesm/tools/ directory
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "openhands_server_manager.py")
+    if not os.path.isfile(script):
+        print("Missing: %s" % script)
+        print("Note: openhands_server_manager.py should be in hermesm/tools/")
+        input("\nPress Enter to return to menu...")
+        return
+    try:
+        result = subprocess.run([sys.executable, script], timeout=300)
+        print("exit code:", result.returncode)
+    except Exception as exc:
+        print("failed to run openhands_server_manager.py: %s" % exc)
+    input("\nPress Enter to return to menu...")
 
 
 def mini_patch_menu():
