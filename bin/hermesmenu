@@ -1,2 +1,3 @@
 #!/bin/bash
-exec python "C:/Users/zerou/hermesmenu.py" "$@"
+# Run hermesmenu.py from the repo root. The script lives one level up from bin/.
+exec python "$(dirname "$0")/../hermesmenu.py" "$@"

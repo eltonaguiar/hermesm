@@ -1,2 +1,2 @@
 @echo off
-python "C:/Users/zerou/hermesm.py" %*
+python %~dp0..\hermesm.py %*
