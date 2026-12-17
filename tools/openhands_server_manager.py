@@ -8,7 +8,7 @@ Usage:
     python tools/openhands_server_manager.py --status # print running status only
 
 Defaults:
-    Port: 3000 (OpenHands default)
+    Port: 8000 (Agent Canvas ingress; override with --port)
     Host: 0.0.0.0
     Install in the active venv if `openhands` is not importable.
 
@@ -32,8 +32,8 @@ from typing import Optional
 # Configuration
 # ---------------------------------------------------------------------------
 
-DEFAULT_PORT = 3000
-# Agent Canvas/OpenHands runs on port 8000 via the ingress gateway
+DEFAULT_PORT = 8000
+# Agent Canvas/OpenHands ingress answers on port 8000 (same as DEFAULT_PORT)
 AGENT_CANVAS_PORT = 8000
 DEFAULT_HOST = "127.0.0.1"
 OPENHANDS_CMD = ["openhands-server"]
@@ -129,7 +129,7 @@ def get_openhands_status(port: int = DEFAULT_PORT) -> int:
         print(f"OpenHands server is running on port {AGENT_CANVAS_PORT} (via Agent Canvas ingress)")
         return 0
     
-    # Fall back to checking the requested port (default 3000)
+    # Fall back to checking the requested port (default 8000)
     if is_openhands_running(port):
         pid = find_openhands_process(port)
         pid_str = f" (pid={pid})" if pid else ""
@@ -140,7 +140,8 @@ def get_openhands_status(port: int = DEFAULT_PORT) -> int:
         print(f"Port {AGENT_CANVAS_PORT} is in use, but the service there did not answer as Agent Canvas/OpenHands.")
         return 1
     print(f"OpenHands server is not running on port {port}.")
-    print(f"Note: Agent Canvas OpenHands is on port {AGENT_CANVAS_PORT} - check if that's running.")
+    if port != AGENT_CANVAS_PORT:
+        print(f"Note: Agent Canvas OpenHands is on port {AGENT_CANVAS_PORT} - check if that's running.")
     return 1
 
 
@@ -205,8 +206,40 @@ def install_openhands(venv_python: str) -> bool:
         return False
 
 
+def _agent_canvas_exe() -> str:
+    """Path to the Agent Canvas launcher, or "" when it is not installed."""
+    import shutil
+    exe = shutil.which("agent-canvas")
+    if exe:
+        return exe
+    cand = os.path.join(os.environ.get("APPDATA", ""), "npm", "agent-canvas.cmd")
+    return cand if os.path.isfile(cand) else ""
+
+
 def start_openhands(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> Optional[subprocess.Popen]:
-    """Launch OpenHands server as a subprocess. Returns the Popen handle."""
+    """Launch OpenHands server as a subprocess. Returns the Popen handle.
+
+    On this host the OpenHands server is the Agent Canvas stack (ingress on
+    8000, agent-server on 18000).  There is no `openhands` Python package and
+    no `openhands-server` command, so starting `python -m openhands.server`
+    just stalled.  Launch `agent-canvas` instead when it is installed.
+    """
+    print(f"Starting OpenHands server on {host}:{port} …")
+    canvas = _agent_canvas_exe()
+    if canvas:
+        proc = subprocess.Popen(
+            [canvas],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        # The first start downloads the agent-server via uvx; allow 180s.
+        for _ in range(180):
+            time.sleep(1.0)
+            if is_openhands_running(port) or is_agent_canvas(port):
+                print(f"Agent Canvas (OpenHands) is running on http://{host}:{port}")
+                return proc
+        print("Agent Canvas did not answer on port %d within 180s. Check %s" % (port, os.path.expanduser("~/.openhands/agent-canvas/logs")))
+        return proc
+
     env = os.environ.copy()
     env["PORT"] = str(port)
     env["HOST"] = host
@@ -218,7 +251,6 @@ def start_openhands(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> Optio
     except FileNotFoundError:
         cmd = [sys.executable] + OPENHANDS_MODULE_CMD
 
-    print(f"Starting OpenHands server on {host}:{port} …")
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     # Wait for it to become healthy
@@ -320,6 +352,13 @@ def start_if_not_running(venv_python: str, port: int = DEFAULT_PORT) -> int:
     if is_openhands_running(port):
         print(f"OpenHands server is already running on port {port}.")
         return 0
+    # Prefer the Agent Canvas launcher when present: `openhands` may be a
+    # partial/stub package with no `openhands.server`, so ensure_installed()
+    # would waste a `pip install openhands` before start_openhands() can run
+    # `agent-canvas`. Only fall back to the Python package when it is absent.
+    if _agent_canvas_exe():
+        proc = start_openhands(port)
+        return 0 if proc is not None else 1
     if not ensure_installed(venv_python):
         return 1
     proc = start_openhands(port)
