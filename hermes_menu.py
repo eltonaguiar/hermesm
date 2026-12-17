@@ -1880,7 +1880,7 @@ def main():
         },
         {
             "label": "OpenHands Server Management (launch/stop/restart/status)",
-            "cmd": "python tools/openhands_server_manager.py",
+            "cmd": "python tools/openhands_server_manager.py --port 8000",
             "handler": openhands_server_manager,
         },
         {
@@ -1936,7 +1936,7 @@ def openhands_server_manager():
         input("\nPress Enter to return to menu...")
         return
     try:
-        result = subprocess.run([sys.executable, script], timeout=300)
+        result = subprocess.run([sys.executable, script, "--port", "8000"], timeout=300)
         print("exit code:", result.returncode)
     except Exception as exc:
         print("failed to run openhands_server_manager.py: %s" % exc)
