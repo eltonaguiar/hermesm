@@ -720,6 +720,36 @@ def fix_whatsapp(restart=False, interactive=True):
         else:
             print("Re-run with --restart to do that now:")
             print("  hermesm fix-whatsapp --restart")
+
+    # Session-fence check: unknown_execution admissions block queued input
+    # on WhatsApp (and other) sessions. Offer to discard them so the chat
+    # can run again without dropping to the `hermes` CLI.
+    try:
+        import sqlite3
+        conn = sqlite3.connect(state_db_path(), timeout=30)
+        c = conn.cursor()
+        c.execute("""
+            SELECT s.id, s.title, COUNT(a.seq) as unknown_count
+            FROM sessions s
+            JOIN session_admissions a ON s.id = a.target_session_id
+            WHERE s.chat_type = 'dm' AND s.chat_id LIKE '%@lid' AND a.status = 'unknown'
+            GROUP BY s.id
+        """)
+        fenced_wa = c.fetchall()
+        if fenced_wa:
+            print("\n[!] WhatsApp session(s) fenced unknown_execution (queued input blocked):")
+            for sid, title, count in fenced_wa:
+                print("    id=%s title=%r unknown_admissions=%d" % (sid, title, count))
+            if interactive:
+                answer = input("Discard unknown admissions for these sessions? [y/N]: ").strip().lower()
+                if answer in ("y", "yes"):
+                    for sid, title, count in fenced_wa:
+                        print("    discarding admission for %s ..." % sid)
+                        sessions_discard(sid, yes=True)
+            conn.close()
+    except Exception as exc:
+        print("[!] Could not check session fences: %s" % exc)
+
     return True
 
 
@@ -1220,6 +1250,114 @@ def reclaim_dead_admission_receipts(db_path=None, dry_run=False):
 
 def state_db_path():
     return os.path.join(HERMES_HOME, "state.db")
+
+
+def sessions_discard(session_id, admission_id=None, yes=False):
+    """Wrapper for `hermes sessions discard` — clears unknown_execution fenced
+    admissions so a jammed session can run again.
+
+    Passes stdin=DEVNULL because `hermes sessions discard` hangs when stdin
+    is an open pipe (documented pitfall in whatsapp-bridge-repair skill).
+    """
+    cmd = ["hermes", "sessions", "discard", session_id]
+    if admission_id:
+        cmd += ["--admission", admission_id]
+    if yes:
+        cmd += ["--yes"]
+    print("Running: " + " ".join(cmd))
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+        )
+        if result.stdout:
+            print(result.stdout.strip())
+        if result.stderr:
+            print(result.stderr.strip())
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("Failed to run hermes sessions discard: %s" % exc)
+        return False
+
+
+def sessions_prune(days, yes=False):
+    """Wrapper for `hermes sessions prune --older-than <days>` — deletes ended
+    sessions older than N days (keeps open/pinned sessions by default)."""
+    cmd = ["hermes", "sessions", "prune", "--older-than", str(days)]
+    if yes:
+        cmd += ["--yes"]
+    print("Running: " + " ".join(cmd))
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
+        )
+        if result.stdout:
+            print(result.stdout.strip())
+        if result.stderr:
+            print(result.stderr.strip())
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("Failed to run hermes sessions prune: %s" % exc)
+        return False
+
+
+def health_check():
+    """Read-only health snapshot: state.db size, fenced (unknown_execution)
+    sessions, WhatsApp sessions with queued admissions."""
+    import sqlite3
+    import time
+
+    print("-- Hermes health --")
+    db_path = state_db_path()
+
+    # state.db size
+    if os.path.exists(db_path):
+        size_mb = os.path.getsize(db_path) / (1024 * 1024)
+        print("state.db: %.1f MB" % size_mb)
+    else:
+        print("state.db: not found")
+
+    # Fenced sessions (unknown_execution admissions)
+    try:
+        conn = sqlite3.connect(db_path, timeout=30)
+        c = conn.cursor()
+
+        c.execute("""
+            SELECT s.id, s.title, s.last_activity_description,
+                   COUNT(a.seq) as unknown_count
+            FROM sessions s
+            JOIN session_admissions a ON s.id = a.target_session_id
+            WHERE a.status = 'unknown'
+            GROUP BY s.id
+        """)
+        fenced = c.fetchall()
+        if fenced:
+            print("\nFENCED SESSIONS (unknown_execution — queued input blocked):")
+            for row in fenced:
+                print("  id=%s title=%r activity=%s unknown_admissions=%d" % row)
+        else:
+            print("\nNo fenced (unknown_execution) sessions.")
+
+        # WhatsApp sessions with queued admissions
+        c.execute("""
+            SELECT s.id, s.title, COUNT(a.seq) as queued_count
+            FROM sessions s
+            JOIN session_admissions a ON s.id = a.target_session_id
+            WHERE s.chat_type = 'dm' AND s.chat_id LIKE '%@lid' AND a.status = 'queued'
+            GROUP BY s.id
+        """)
+        wa_queued = c.fetchall()
+        if wa_queued:
+            print("\nWhatsApp sessions with queued admissions:")
+            for row in wa_queued:
+                print("  id=%s title=%r queued=%d" % row)
+        else:
+            print("No WhatsApp sessions with queued admissions.")
+
+        conn.close()
+    except Exception as exc:
+        print("\nCould not read state.db: %s" % exc)
+
+    return True
 
 
 def human_bytes(n):
@@ -1769,6 +1907,48 @@ def main():
             raise SystemExit(0 if purge_generated_sessions(assume_yes=yes) else 1)
         if command in ("patch-mini", "mini-patch", "patch-minisweagent"):
             raise SystemExit(patch_mini(args[1:]))
+        if command in ("pi-models", "pi-health", "pimodels"):
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance", "pi_model_health.py")
+            raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
+        if command in ("sessions", "session"):
+            sub = args[1].lower() if len(args) > 1 else ""
+            if sub == "discard":
+                if len(args) < 3:
+                    print("usage: hermesm sessions discard <session> [--admission <id>] [--yes]")
+                    raise SystemExit(2)
+                session_id = args[2]
+                admission_id = None
+                yes = False
+                rest = args[3:]
+                i = 0
+                while i < len(rest):
+                    if rest[i] == "--admission" and i + 1 < len(rest):
+                        admission_id = rest[i + 1]
+                        i += 2
+                    elif rest[i] in ("-y", "--yes"):
+                        yes = True
+                        i += 1
+                    else:
+                        i += 1
+                raise SystemExit(0 if sessions_discard(session_id, admission_id=admission_id, yes=yes) else 1)
+            elif sub == "prune":
+                if len(args) < 3:
+                    print("usage: hermesm sessions prune <days> [--yes]")
+                    raise SystemExit(2)
+                try:
+                    days = int(args[2])
+                except ValueError:
+                    print("days must be a number (e.g. 15)")
+                    raise SystemExit(2)
+                yes = any(a in ("-y", "--yes") for a in args[3:])
+                raise SystemExit(0 if sessions_prune(days, yes=yes) else 1)
+            else:
+                print("usage: hermesm sessions {discard|prune} ...")
+                print("  discard <session> [--admission <id>] [--yes]  clear unknown_execution fenced admission")
+                print("  prune   <days> [--yes]                  delete ended sessions older than N days")
+                raise SystemExit(2)
+        if command in ("health", "health-check", "healthcheck"):
+            raise SystemExit(0 if health_check() else 1)
         if command in ("-h", "--help", "help"):
             print("Usage: hermesm [fix-whatsapp [--restart]] [gateway restart [--force] [-y]] [whatsapp diagnose [--repair]] [venv-sync [--fix]]")
             print("  (no arguments)         interactive menu")
@@ -1791,6 +1971,13 @@ def main():
             print("  optimize [-y]           stop the gateway, compact state.db")
             print("                         (sessions optimize: FTS merge + VACUUM,")
             print("                         deletes nothing), start it again, verify")
+            print("  sessions discard <session> [--admission <id>] [--yes]")
+            print("                         clear unknown_execution fenced admission so")
+            print("                         a jammed chat (e.g. WhatsApp) runs again")
+            print("  sessions prune <days> [--yes]")
+            print("                         delete ended sessions older than N days")
+            print("  health                 read-only snapshot: state.db size, fenced")
+            print("                         sessions, WhatsApp sessions with queued input")
             print("Helper doc: " + WHATSAPP_HELPER_DOC)
             return
         print("Unknown command: %s" % args[0])
@@ -1888,6 +2075,16 @@ def main():
             "cmd": "hermesm patch-mini [--dry-run] [--verify]",
             "handler": mini_patch_menu,
         },
+        {
+            "label": "Session health + fence check (unknown_execution)",
+            "cmd": "hermesm health",
+            "handler": lambda: health_check(),
+        },
+        {
+            "label": "Sessions discard / prune wrapper",
+            "cmd": "hermesm sessions {discard|prune} ...",
+            "handler": sessions_menu,
+        },
     ]
     run_menu("Hermes Menu", items)
 
@@ -1947,6 +2144,37 @@ def mini_patch_menu():
     print("\n-- Patch local mini-swe-agent (lone-surrogate fix, issue #1116) --")
     rc = patch_mini(["--verify"])
     print("patch-mini:", "OK" if rc == 0 else "FAILED (exit %d)" % rc)
+
+
+def sessions_menu():
+    """Interactive submenu for sessions discard / prune."""
+    while True:
+        print("\n-- Sessions (discard / prune) --")
+        print("  [1] discard <session> [--admission <id>] [--yes]")
+        print("  [2] prune <days> [--yes]")
+        print("  [0] back")
+        choice = input("Select: ").strip()
+        if choice == "0":
+            return
+        if choice == "1":
+            session_id = input("session id: ").strip()
+            if not session_id:
+                continue
+            admission_id = input("admission id (optional, press Enter to skip): ").strip() or None
+            yes = input("skip confirmation? [y/N]: ").strip().lower() in ("y", "yes")
+            sessions_discard(session_id, admission_id=admission_id, yes=yes)
+        elif choice == "2":
+            days = input("older than N days: ").strip()
+            try:
+                days = int(days)
+            except ValueError:
+                print("days must be a number")
+                continue
+            yes = input("skip confirmation? [y/N]: ").strip().lower() in ("y", "yes")
+            sessions_prune(days, yes=yes)
+        else:
+            print("Invalid input.")
+        input("\nPress Enter to return...")
 
 
 def _local_script(name):

@@ -136,6 +136,25 @@ park the marker plus the stale `.hermes-update-paused-gateways*.json` in
 `HERMES_SKIP_WINDOWS_ACL_REPAIR=1` (one run only), then relaunch. It finished in ~90 s
 here because the three products were already current.
 
+## PM update failures on Windows
+
+`hermes pm update` fails on Windows with `Access is denied` (WinError 5) when a tool
+directory has files locked by running processes. The PM install process uses atomic
+renames (e.g., `git-2.56.1+1-win32-x64` → `.previous-git-2.56.1+1-win32-x64`) which
+Windows rejects if any file in the directory is open/locked.
+
+**Typical cause:** Background Python processes (subagents, cron jobs, COMS scripts) from
+`%LOCALAPPDATA%\hermes\tools\python-*` or other tool directories.
+
+**Recovery steps:**
+1. Identify locked processes: `Get-Process -Name python -ErrorAction SilentlyContinue`
+2. Terminate processes holding tool locks (if safe to do so)
+3. Run `hermes pm gc` to clean up orphaned tool installations
+4. Move stale update markers: `Move-Item .hermes-update-* stale-update-<timestamp>/`
+5. Retry `hermes pm update`
+
+**See GitHub issue #171462 for upstream tracking.**
+
 ## Disk report and safe prunes (`hermesm disk`)
 
 Sizes measured 2026-12-12 (about 24 GB total): `cache/scratch` 10.4 GB, `tools` 3.2 GB
@@ -148,12 +167,12 @@ itself the symptom. File counts are printed next to sizes: the entry count is wh
 the next update's ACL walk slow, not the bytes.
 
 - `--prune-scratch N`: lists `cache/scratch` children whose newest file is older than N
-days. Deletes only with `--apply`, and only inside `cache/scratch`.
+  days. Deletes only with `--apply`, and only inside `cache/scratch`.
 - `--pm-gc`: runs Hermes' own `hermes pm gc`. Measured here: 3,186 MB -> 1,924 MB by
-dropping `chromium-1208`, `chromium-1248`, `cua-driver-0.21.0`, `git-2.53.0` and
-`npm-12.0.2`.
+  dropping `chromium-1208`, `chromium-1248`, `cua-driver-0.21.0`, `git-2.53.0` and
+  `npm-12.0.2`.
 - Nothing else is deleted. `backups/` holds recovery points; `node_modules` is needed for
-the next product build.
+  the next product build.
 
 On 2026-12-12 every `cache/scratch` child was 0-2 days old, so nothing qualified at a
 3-day window - an age threshold must come from the operator, not from this script.
@@ -181,7 +200,7 @@ On 2026-12-12 every `cache/scratch` child was 0-2 days old, so nothing qualified
 
 - `hermes gateway stop` refuses while cron sessions are live; use `--yes`.
 - `\Hermes_Gateway_Guard` respawns the gateway within seconds and re-claims `state.db`, so
-  `sessions optimize` can never win the race unless the guard task is paused first (the
+  `sessions optimize` cannot win the race unless the guard task is paused first (the
   script does this and re-enables it in a `finally`).
 - `hermes sessions export` refuses sessions over 20,000 messages, which are exactly the
   ones worth backing up before a prune. Export them per-session, or don't prune.
@@ -194,3 +213,53 @@ On 2026-12-12 every `cache/scratch` child was 0-2 days old, so nothing qualified
   title is written directly, with a short id suffix to survive a re-split.
 - `hermes --resume <id> -z` is rejected by this build (`invalid_params`) even for a 30-message
   session, which is why `hermesm split` seeds a new session instead of compacting the old one.
+
+## pi model health and dead-model archiving (`pi_model_health.py`)
+
+pi keeps its catalogue in `~/.pi/agent/models-store.json`; each model row has `status`
+(`live` / `archived` / absent = never probed), `enabled` and `archiveReason`. `pi --list-models`
+prints archived rows too, so it is a catalogue, not a health check. `pi_model_health.py`
+reads the statuses and live-probes one model per provider.
+
+**The methodology (why not just "archive what fails"):**
+
+1. **429 / rate-limit is never death.** Free tiers reset; a rate-limited model is sleeping.
+   The store's own reason string proves the trap: `"... (401 auth / 402 insufficient balance /
+   rate limited 0 quota)"` lumps three outcomes together and only the first two are permanent.
+2. **Archive only on auth/balance failures:** HTTP 401, 402, 403 (incl. 403 "Key limit exceeded").
+   These do not heal without the user rotating or raising a key.
+3. **Check the provider's own budget before blaming the model.** Where a balance
+   endpoint exists (openrouter `/api/v1/key`, deepseek `/user/balance`), a remaining
+   budget of 0 excludes the provider even if the probe was ambiguous: openrouter's
+   403 here was `$0.00 of $0.00 used; does not reset` - a per-key limit of zero, not a
+   transient. Providers that publish no balance report `UNKNOWN`, never `0`.
+3. **A model with no status was never probed** - probe before judging it.
+4. **Probe one model per provider, 1 token, 20 s.** A provider is a unit for auth: one 401 means
+   the key is dead for all of its models.
+5. **The `model` field of the response is provenance, not the request string** - log what served.
+6. **Catalogue size is not capacity.** openrouter listed 543 models and had zero budget;
+   subq listed 2 with no key. Judge a provider by a probe plus its budget, not its row count.
+
+Measured 2026-12-16: `nvidia`, `apinex`, `inception` LIVE (200); `deepseek`, `kimi-coding` DEAD
+(401 invalid key); `openrouter` 403 "Key limit exceeded (total limit) $0.00 of $0.00"; `mistral`
+not probeable (its own `mistral-conversations` API shape); `subq` no key in env.
+
+```
+python pi_model_health.py                     # status summary, read-only
+python pi_model_health.py --probe             # + 1-token live call per provider
+python pi_model_health.py --probe --archive-dead            # dry run
+python pi_model_health.py --probe --archive-dead --apply    # write (timestamped .bak)
+python pi_model_health.py --freellm           # FreeLLMAPI wiring notes
+```
+
+Archiving marks rows `status=archived, enabled=false` and writes an `archiveReason` with the
+HTTP code and timestamp; the file is rewritten atomically and a `.bak-pihealth-<stamp>` is kept.
+
+### FreeLLMAPI: import the router, not its catalogue
+
+`:31415` advertises ~740 ids that churn daily and only ~21 % answer. Do **not** import that
+catalogue into pi. Wire only the stable router aliases in `~/.pi/agent/models.json`:
+`auto` (active routing profile) and `auto:fast` (speed-first) - both verified 200 on
+2026-12-16. A pinned concrete id gets no failover and dies with its backend; the aliases
+fail over across the whole chain. Giant context, if ever needed, is `auto:giant context`
+(the profile name is case- and space-sensitive).
