@@ -34,7 +34,7 @@ STORE_ALIAS = os.path.join(
 def _capture(cmd_parts, timeout=30):
     """Run a command and return its stripped stdout ("" when it fails)."""
     try:
-        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return ""
     return (result.stdout or "").strip()
@@ -121,7 +121,7 @@ def open_store_app():
     try:
         subprocess.run(
             ["powershell", "-NoProfile", "-Command", "Start-Process 'shell:AppsFolder\\\\%s'" % aumid],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         return True
     except (OSError, subprocess.SubprocessError):
@@ -172,7 +172,7 @@ def run_hermes_command(title, cmd_parts):
     print("\n-- " + title + " --")
     print("Launching: " + " ".join(cmd_parts))
     try:
-        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         out = (result.stdout or "").strip()
         err = (result.stderr or "").strip()
         if out:
@@ -482,7 +482,7 @@ def verify_bridge_deps(bridge_dir, env, check_peers=True):
     try:
         result = subprocess.run(
             [node, "--input-type=module", "-e", script],
-            cwd=bridge_dir, capture_output=True, text=True, timeout=120, env=env,
+            cwd=bridge_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env=env,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         print("Could not verify modules with Node: %s" % exc)
@@ -522,7 +522,7 @@ def restart_gateway_for_whatsapp(assume_yes=True):
     cmd_parts = gateway_cmd_parts(["gateway", "restart"] + (["-y"] if assume_yes else []))
     print("Launching: " + " ".join(cmd_parts))
     try:
-        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=180)
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     except (OSError, subprocess.SubprocessError) as exc:
         print("Restart failed to run: %s" % exc)
         return False
@@ -581,7 +581,7 @@ def fix_whatsapp(restart=False, interactive=True):
     # A *selected* npm can still be broken (half-extracted PM store). Smoke-test
     # it before trusting an install against the live bridge tree.
     try:
-        ver = subprocess.run([npm, "--version"], capture_output=True, text=True, timeout=30)
+        ver = subprocess.run([npm, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         if ver.returncode != 0:
             print("[X] PM npm does not run: %s" % _tail(ver.stderr or ver.stdout))
             print("  Remediation: run `hermes pm install`, then retry.")
@@ -606,7 +606,7 @@ def fix_whatsapp(restart=False, interactive=True):
         if restart:
             print("  Stopping it so the gateway can own the session after restart...")
             subprocess.run(["taskkill", "/PID", str(owner_pid), "/F"],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     sess_dir = os.path.join(HERMES_HOME, "whatsapp", "session")
     if gw_state != "connected" and session_logged_out(sess_dir):
         print("[!] Logged-out session marker found under %s" % sess_dir)
@@ -630,8 +630,8 @@ def fix_whatsapp(restart=False, interactive=True):
     try:
         result = subprocess.run(
             [npm, "install", "--no-audit", "--no-fund"],
-            cwd=bridge_dir, capture_output=True, text=True, timeout=WHATSAPP_NPM_TIMEOUT,
-            env=env, encoding="utf-8", errors="replace",
+            cwd=bridge_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=WHATSAPP_NPM_TIMEOUT,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         print("[X] npm install timed out after %ds" % WHATSAPP_NPM_TIMEOUT)
@@ -879,7 +879,7 @@ def restart_desktop_app():
     print("\n-- Restart Hermes Desktop App --")
     print("Killing redundant 'Hermes Agent.exe' processes (gateway hermes.exe is left running)...")
     try:
-        result = subprocess.run(["taskkill", "/F", "/IM", "Hermes Agent.exe"], capture_output=True, text=True)
+        result = subprocess.run(["taskkill", "/F", "/IM", "Hermes Agent.exe"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         out = (result.stdout or "").strip()
         err = (result.stderr or "").strip()
         if out:
@@ -1267,7 +1267,7 @@ def sessions_discard(session_id, admission_id=None, yes=False):
     print("Running: " + " ".join(cmd))
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, stdin=subprocess.DEVNULL,
         )
         if result.stdout:
             print(result.stdout.strip())
@@ -1288,7 +1288,7 @@ def sessions_prune(days, yes=False):
     print("Running: " + " ".join(cmd))
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, stdin=subprocess.DEVNULL,
         )
         if result.stdout:
             print(result.stdout.strip())
@@ -1393,7 +1393,7 @@ def run_capture_logged(cmd_parts, log_path, timeout):
     """Run a command, append its output to log_path, return (code, output)."""
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
     try:
-        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
         code = result.returncode
         out = ((result.stdout or "") + (result.stderr or "")).strip()
     except FileNotFoundError:
@@ -1594,7 +1594,7 @@ def venv_sync_check(repair=False):
              "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
              "Where-Object { $_.CommandLine -match 'gateway' } | "
              "Select-Object -First 1 -ExpandProperty CommandLine"],
-            capture_output=True, text=True, timeout=30).stdout
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
         m = _re.search(r"([A-Za-z]:\\Program Files\\WindowsApps\\.*?hermes-agent)", out)
         if m:
             sealed_payload = m.group(1)
@@ -1673,7 +1673,7 @@ def _config_model_retention():
 def _run_capture(cmd_parts, timeout=180):
     """Return (returncode, combined output)."""
     try:
-        result = subprocess.run(cmd_parts, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(cmd_parts, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except FileNotFoundError:
         return 127, "Error: %r not found." % (cmd_parts[0],)
     except subprocess.TimeoutExpired:
