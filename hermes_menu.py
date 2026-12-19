@@ -1897,7 +1897,7 @@ def main():
                 sub[0] = "stop"
             raise SystemExit(subprocess.run([sys.executable, script] + sub).returncode)
         if command in ("ai", "ai-status", "local-ai", "models"):
-            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_status.py")
+            script = _local_script("ai_status.py")
             forwarded = [x for x in args[1:] if x.startswith("--") or x.isdigit()]
             raise SystemExit(subprocess.run([sys.executable, script] + forwarded).returncode)
         if command in ("doctor", "doc"):
@@ -2178,7 +2178,19 @@ def sessions_menu():
 
 
 def _local_script(name):
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, name),
+        os.path.join(here, "maintenance", name),
+        os.path.join(here, "hermesm", name),
+        os.path.join(here, "hermesm", "maintenance", name),
+        os.path.join(os.path.expanduser("~"), "hermesm", name),
+        os.path.join(os.path.expanduser("~"), "hermesm", "maintenance", name),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return candidates[0]
 
 
 def local_ai_status_menu():

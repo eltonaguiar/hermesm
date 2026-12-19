@@ -151,14 +151,14 @@ def windows_report(watch: int) -> dict:
         "loaded": [{"name": m.get("name") or m.get("model"),
                     "size_gb": round((m.get("size") or 0) / 1e9, 2),
                     "vram_gb": round((m.get("size_vram") or 0) / 1e9, 2),
-                    "expires_at": m.get("expires_at")} for m in ((b or {}).get("models") or [])],
+                    "expires_at": m.get("expires_at")} for m in ((b if isinstance(b, dict) else {}).get("models") or [])],
         "openai_base": OLLAMA.rstrip("/") + "/v1"})
     add("lmstudio", LMSTUDIO, "lmstudio", "/v1/models",
-        lambda b: {"models": [m.get("id") for m in ((b or {}).get("data") or [])][:10]})
+        lambda b: {"models": [m.get("id") for m in ((b if isinstance(b, dict) else {}).get("data") or [])][:10]})
     add("vllm", VLLM, "vllm", "/v1/models",
-        lambda b: {"models": [m.get("id") for m in ((b or {}).get("data") or [])][:10]})
+        lambda b: {"models": [m.get("id") for m in ((b if isinstance(b, dict) else {}).get("data") or [])][:10]})
     add("llama.cpp", LLAMACPP, "llama.cpp", "/v1/models",
-        lambda b: {"models": [m.get("id") for m in ((b or {}).get("data") or [])][:10]})
+        lambda b: {"models": [m.get("id") for m in ((b if isinstance(b, dict) else {}).get("data") or [])][:10]})
 
     g = out["gpu"]
     out["busy"] = busy_from_gpu(g) or any(
