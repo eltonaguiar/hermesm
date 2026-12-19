@@ -1,2 +1,2 @@
 @echo off
-python %~dp0hermes_menu.py %*
+python "%~dp0..\hermes_menu.py" %*

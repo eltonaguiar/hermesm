@@ -1,3 +1,2 @@
-﻿#!/bin/bash
-   python "$(dirname "$0")/hermesmenu.py" "$@"
-   
+#!/bin/bash
+exec python "$(dirname "$0")/../hermesmenu.py" "$@"
