@@ -14,6 +14,8 @@ import time
 MSIX_PACKAGE = "NousResearchInc.HermesAgent"
 API_PORT = 8642
 WHATSAPP_BRIDGE_PORT = 3002
+TRADING_COMPETITION_DIR = r"C:\Users\zerou\Downloads\TradingCompetitionFrameworks"
+TRADING_DASHBOARD_PORT = 8765
 HERMES_HOME = os.environ.get("HERMES_HOME") or os.path.join(
     os.environ.get("LOCALAPPDATA", r"C:\Users\zerou\AppData\Local"), "hermes",
 )
@@ -2085,6 +2087,11 @@ def main():
             "cmd": "hermesm sessions {discard|prune} ...",
             "handler": sessions_menu,
         },
+        {
+            "label": "Trading competition dashboard (OMS-1 feed rebuild / server / status)",
+            "cmd": "cd %s && python scripts/build_dashboard_feed.py --season OMS-1  |  python scripts/serve_dashboard.py --rebuild  |  status 127.0.0.1:%d" % (TRADING_COMPETITION_DIR, TRADING_DASHBOARD_PORT),
+            "handler": trading_competition_menu,
+        },
     ]
     run_menu("Hermes Menu", items)
 
@@ -2304,6 +2311,48 @@ def coms_submenu():
             input("\nPress Enter to return...")
         else:
             print("Invalid input.")
+
+
+def _trading_competition_run(args):
+    """Run a TradingCompetitionFrameworks script from its own directory."""
+    scripts_dir = os.path.join(TRADING_COMPETITION_DIR, "scripts")
+    if not os.path.isdir(scripts_dir):
+        print("Missing: %s" % scripts_dir)
+        return 1
+    try:
+        return subprocess.run([sys.executable] + list(args), cwd=TRADING_COMPETITION_DIR).returncode
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print("failed to run %s: %s" % (args[0], exc))
+        return 1
+
+
+def trading_competition_menu():
+    """Trading competition dashboard: rebuild the OMS-1 feed, serve it, status."""
+    while True:
+        print("\n-- Trading competition (OMS-1) --")
+        print("  [1] Rebuild dashboard feed (season OMS-1)")
+        print("  [2] Launch dashboard server (http://127.0.0.1:%d)" % TRADING_DASHBOARD_PORT)
+        print("  [3] Status (is 127.0.0.1:%d listening)" % TRADING_DASHBOARD_PORT)
+        print("  [0] back")
+        choice = input("Select: ").strip()
+        if choice == "0":
+            return
+        if choice == "1":
+            _trading_competition_run(["scripts/build_dashboard_feed.py", "--season", "OMS-1"])
+        elif choice == "2":
+            print("Serving on http://127.0.0.1:%d/  (Ctrl+C to stop)" % TRADING_DASHBOARD_PORT)
+            _trading_competition_run(["scripts/serve_dashboard.py", "--rebuild"])
+        elif choice == "3":
+            if port_is_listening(TRADING_DASHBOARD_PORT):
+                print("Listening: http://127.0.0.1:%d/" % TRADING_DASHBOARD_PORT)
+            else:
+                print("Not listening on 127.0.0.1:%d" % TRADING_DASHBOARD_PORT)
+        else:
+            print("Invalid input.")
+            continue
+        input("\nPress Enter to return to menu...")
 
 
 
