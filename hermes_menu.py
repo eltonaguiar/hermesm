@@ -2132,10 +2132,17 @@ def patch_mini(rest):
 def openhands_server_manager():
     """OpenHands server management: launch, stop, restart, check status."""
     print("\n-- OpenHands Server Management --")
-    # Script is in hermesm/tools/ directory
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "openhands_server_manager.py")
-    if not os.path.isfile(script):
-        print("Missing: %s" % script)
+    # The tool can live next to this menu (hermesm/tools/) or in another
+    # hermesm checkout; a copy without tools/ must not report "Missing".
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "tools", "openhands_server_manager.py"),
+        os.path.join(os.path.expanduser("~"), "hermesm", "tools", "openhands_server_manager.py"),
+        os.path.join(here, "..", "hermesm", "tools", "openhands_server_manager.py"),
+    ]
+    script = next((c for c in candidates if os.path.isfile(c)), "")
+    if not script:
+        print("Missing: searched %s" % ", ".join(candidates))
         print("Note: openhands_server_manager.py should be in hermesm/tools/")
         input("\nPress Enter to return to menu...")
         return
