@@ -191,6 +191,43 @@ correlated entries as independent - but read the shape, not just the t:
 Rule added: report `t per day` beside `t per trade`, plus `days` and `symbols`. A high t on one symbol is
 a regime observation; a high t on 133 symbols over two years is an edge candidate.
 
+## at_local_picks: 223M rows, 98.3% of them unpriceable
+
+`rb_picks_strategy_stats` (2,453 strategy/asset/status groups) settles what this table is:
+
+- **223,313,869 rows**, not the 76.2M `information_schema` reported - it undercounts by 3x here, worse
+  than the 30% miss on `bt_backtest_trades`. Never size a scan from the estimate.
+- **219,568,205 rows (98.3%) have no exit price** and sit in status `ACTIVE`. Of those, **219,446,712 come
+  from `coinglass`** alone: one source's signal firehose, never resolved.
+- Only **3,745,637 rows (1.7%)** are priced, and those are split `WON` 1,419,272 / `LOST` 2,323,106.
+
+**A mean taken inside a status group is not a return.** `WON` rows are the winners by construction, so
+`momentum_breakout` showing +8.70% inside `WON` says nothing; the same strategy's `LOST` rows average -6.61%.
+Only the pooled figure, weighted by row count, is quotable:
+
+| source | strategy | priced | win rate | **pooled mean/trade** | mean WON | mean LOST |
+|---|---|---:|---:|---:|---:|---:|
+| alpha_engine | volume_spike_breakout | 774,008 | 15.6% | **-1.530%** | +3.71 | -2.50 |
+| battleground | mega_mutation_tournament | 738,361 | 63.5% | **+2.684%** | +6.28 | -3.58 |
+| ml_battleground | extreme_fear | 569,737 | 39.8% | **-0.715%** | +6.61 | -5.57 |
+| alpha_engine | macd_rsi_confluence | 504,552 | 29.5% | **-0.528%** | +2.99 | -2.00 |
+| alpha_engine | stochrsi_macd_combo | 145,472 | 19.5% | **-1.025%** | +3.00 | -2.00 |
+| kimi_riseoftheclaw | unknown | 132,863 | 27.5% | **-0.047%** | +0.21 | -0.14 |
+| ml_battleground | momentum_breakout | 109,442 | 48.6% | **+0.834%** | +8.70 | -6.61 |
+
+Six of the eight strategies with >100k priced rows lose money before costs. The one clear positive,
+`battleground/mega_mutation_tournament`, wins 63.5% of the time and nets +2.68%/trade gross - the only
+result in either ledger that looks like a real edge and is not a single-symbol artefact, though it is
+still undeduped and unclustered.
+
+**Caveats carried by these figures, not hidden:** no dedupe pass yet on this table, no day clustering, no
+cost subtraction. Gross means; treat +2.68% as an upper bound, and -1.53% as a floor that only gets worse.
+
+**Operational consequence:** `at_local_picks` does not need a rollup so much as a retention policy. 219M
+unpriced `ACTIVE` rows from one source are storage and I/O cost with zero analytical value. Dropping or
+archiving `coinglass` rows older than the hold window would shrink the table by ~98% without losing a
+single resolvable trade - worth doing before any further scan.
+
 ## Chunking, because the host kills long scans
 
 A full-table `GROUP BY` over 27M+ rows dies at ~120 s (`2013 Lost connection`). Walk the primary
