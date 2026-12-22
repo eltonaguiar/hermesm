@@ -120,6 +120,40 @@ One check the reviewer proposed is worth running as a standing validation: the c
 between stored `pnl_pct` and price-implied pnl. If it is low, the stored column is telling a
 different story than the prices, which is the failure mode this whole document exists for.
 
+## Effective sample size: the row count is a lie by 100-1,000x
+
+`rb_v3_trade_quality` deduplicates on (symbol, direction, entry_time, exit_price) before computing
+any statistic. The result is the most important number in this document:
+
+| strategy | priced rows | distinct trades | duplication | net mean/trade | t (dedup) |
+|---|---:|---:|---:|---:|---:|
+| meta_strategy (CRYPTO) | 1,726,719 | **1,624** | 1,063x | +0.261% | +3.7 |
+| quan_engine (CRYPTO) | 1,148,692 | **7,700** | 149x | -0.020% | +5.7 |
+| VolumePriceConfirmationReversal | 53,744 | 502 | 107x | +0.427% | +4.2 |
+| VolumeDivergence_Reversal | 48,696 | 362 | 135x | -0.125% | -0.4 |
+| VolumeWeightedMedianZScore | 37,818 | 315 | 120x | -0.161% | -0.4 |
+| BettingAgainstBeta | 37,783 | 280 | 135x | +0.073% | +1.6 |
+| CorrHmaTrend | 28,694 | 154 | 186x | +1.822% | +4.0 |
+| CorrVwapReversion | 24,830 | 156 | 159x | +0.849% | +3.0 |
+| KIMI_signal_tracker | 25,613 | 47 | 545x | -2.372% | -1.7 |
+
+Every "n" quoted before this pass was a count of copies, not of trades. A strategy with 1.7M rows
+has 1,624 trades. Consequences:
+
+- **Statistical significance claimed on row counts is meaningless.** The t-statistics above use the
+  deduplicated n; on the raw rows they would be inflated by up to 32x in the standard error.
+- **What survives net of 0.10% round-turn, with n and t stated:** `meta_strategy` +0.26%/trade
+  (n=1,624, t=3.7), `VolumePriceConfirmationReversal` +0.43% (n=502, t=4.2), `CorrHmaTrend` +1.82%
+  (n=154, t=4.0), `CorrVwapReversion` +0.85% (n=156, t=3.0). `quan_engine`, despite a healthy-looking
+  +0.08% gross over 7,700 trades, is **negative after costs** (-0.02%).
+- **`quan_engine`'s t of +5.7 is the strongest statistic here** — but its mean is smaller than the cost
+  assumption, so a lower fee tier flips its sign. The statistic is real; the edge is not.
+- Small n is not automatically dismissible, but n=154 with a t of 4.0 is one lucky regime away from zero.
+  Report it as a candidate, never as an edge.
+
+Dedupe is now mandatory, not optional: run it before quoting any frequency, any win rate, or any
+significance claim from this ledger.
+
 ## Chunking, because the host kills long scans
 
 A full-table `GROUP BY` over 27M+ rows dies at ~120 s (`2013 Lost connection`). Walk the primary
