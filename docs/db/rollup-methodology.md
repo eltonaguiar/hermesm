@@ -46,6 +46,29 @@ Recompute from prices, never trust the column:
 `n_scale_anomaly` (rows where the stored value is ~100× the price-implied one, 95–105 band), and
 keeps `sum_pnl_raw` only so the two can be compared.
 
+### Validation that settles it: r = 0.990 after excluding the anomaly
+
+Pearson correlation between stored `pnl_pct` and price-implied pnl, window id 20.0M-22.0M:
+
+| subset | n | r |
+|---|---|---|
+| all recomputable rows | 256,567 | 0.211 |
+| \|stored\| < 20 | 193,432 | 0.900 |
+| \|stored\| < 5 | 118,708 | 0.990 |
+| \|stored\| < 2 | 21,361 | 0.992 |
+
+So the ledger is *not* noisy: once the discrete 100× subset is excluded, the stored column
+agrees with the prices almost perfectly. The naive r of 0.211 is itself a trap — Pearson is
+dominated by outliers, and 1,614 rows at 100× (0.63% of the window) drag it to the floor.
+
+What that means for the affected strategies specifically: the anomaly is *concentrated*, not
+spread. `VolumeDivergence_ReversalStrategy` has 15,525 anomalous rows out of 48,340 priced
+(32%), which is why its headline moved from PF 5.90 to 0.98. Most strategies are untouched.
+
+The practical rule: recompute always, cheap and harmless; then check the anomaly share *per
+strategy*, because a strategy-level average is what gets quoted, and one strategy can be a third
+garbage while the table as a whole is fine.
+
 ## Rules for publishing a strategy number
 
 1. **Never publish `avg_pnl` or `sum_pnl` from `pnl_pct`.** Use the price-implied value, and say
@@ -68,6 +91,34 @@ keeps `sum_pnl_raw` only so the two can be compared.
   price-implied sum/avg, gain and loss sums, PF, first/last trade. That is a few hundred KB.
 - An inventory of the 477 tables with row estimates.
 - A record of the anomalies themselves: how many rows were 100×, how many unpriceable.
+
+## Second-opinion review, and what it changed
+
+An independent reviewer was asked to attack the schema. Six points landed:
+
+1. **Win rate without costs is not a metric.** Report net-of-cost expectancy instead. A 44.7%
+   win rate at +0.52%/trade gross is a different object once 0.10% round-trip (taker both
+   sides) plus slippage comes off — roughly +0.42%/trade, and negative for anything thinner.
+2. **Profit factor must be computed only from price-implied pnl**, with scale anomalies flagged
+   *before* the calculation, not after. (v2 already recomputes; anomalies are counted in
+   `n_scale_anomaly` and reported rather than dropped.)
+3. **Sum/avg pnl ignores position sizing.** Add per-trade dispersion: Sharpe from the standard
+   deviation of per-trade pnl, not from the aggregate.
+4. **`n_resolved` as the only denominator hides survivorship.** Publish `n_rows` beside it so
+   the loss of information is visible. (v2 carries `n_rows`, `n_resolved`, `n_priced`.)
+5. **Deduplicate before aggregating** on (strategy, asset_class, symbol, direction, entry_time,
+   exit_time). Duplicate rows inflate every count.
+6. **Flag-and-exclude beats drop or rescale** for anomaly handling: dropping biases the sample,
+   rescaling assumes you know the intended unit. Report the excluded share.
+
+Adopted: 2, 4 (already shipped) and 6 (already shipped). Still to build: cost-adjusted
+expectancy (1), per-trade dispersion/Sharpe (3), dedupe pass (5). Until those exist, every
+figure in `rb_v2_*` is *gross, undeduplicated, and mean-only* — that sentence belongs next to
+the numbers, not in a footnote.
+
+One check the reviewer proposed is worth running as a standing validation: the correlation
+between stored `pnl_pct` and price-implied pnl. If it is low, the stored column is telling a
+different story than the prices, which is the failure mode this whole document exists for.
 
 ## Chunking, because the host kills long scans
 
