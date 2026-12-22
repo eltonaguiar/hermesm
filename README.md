@@ -22,6 +22,8 @@ machine; see Restore below.
 | `coms_status.py` | Read-only COMS viewer (paho): summary, notes, read, inbox, roster, search, ls; `--json`. Re-execs under a paho-capable python with PYTHONHOME/PYTHONPATH stripped. |
 | `maintenance/mini_surrogate_patch.py` | Patches the local `mini-swe-agent` install (issue #1116): `clean_surrogates` helpers, UTF-8/replace stdio at import, safe `save()`, lazy prompt. Idempotent (marker file `.surrogate-patch`); re-run after a `pip` upgrade. |
 | `maintenance/freeze_status.py` | FreezeWatch control (status/start/stop) for the Windows performance collector + snapshot task; prints CSV row count and freshness. |
+| `docs/local-ai/` | Local AI: model-lock protocol, gx10 endpoints, concurrency research, 
+  `gx10_ask.sh` wrapper, archived `omp` skill. |
 | `maintenance/ai_status.py` | Local AI status across Windows and the Linux box: ports/base URLs/providers, loaded models, GPU util+power, BUSY/IDLE, and a last-seen-busy state file (`%LOCALAPPDATA%\hermesm\ai_status_state.json`). |
 | `maintenance/health_snapshot.py` | Read-only health snapshot (~10 s): store size, huge sessions, mutex/lock warnings, bounded scratch size. |
 | `maintenance/update_doctor.py` | Is an update stuck or owed? Last hand-off stage, update marker, the running completion child and its py-spy stack, install-stamp vs HEAD. `--fix` performs the recovery. |
