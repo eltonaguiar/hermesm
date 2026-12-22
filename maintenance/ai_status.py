@@ -210,7 +210,25 @@ for p in 11434 8801 8080 8101 8000 1234; do
   if [ -z "$code" ]; then code=000; fi
   echo "PORT $p=$code"
 done
+# llama.cpp returns 404 on / but 200 on /health, so probe the right path or it looks dead
+for p in 8081 8082; do
+  code=$(curl -s -o /dev/null -m 2 -w '%{http_code}' http://127.0.0.1:$p/health 2>/dev/null) || true
+  if [ -z "$code" ]; then code=000; fi
+  echo "PORT $p=$code"
+done
 echo "OLLAMA_PS=$(curl -s -m 3 http://127.0.0.1:11434/api/ps 2>/dev/null | tr -d '\n' | head -c 1200)"
+# llama-server instances advertise their model as the gguf PATH, so keep the whole string.
+for p in 8081 8082; do
+  id=$(curl -s -m 3 http://127.0.0.1:$p/v1/models 2>/dev/null | sed -n 's/.*"name":"\([^"]*\)".*/\1/p' | head -1)
+  echo "LLAMA_$p=$id"
+done
+# model-lock board (see bin/model-lock): who currently holds each local model
+if [ -x "$HOME/bin/model-lock" ]; then
+  echo "LOCK_AVAILABLE=1"
+  "$HOME/bin/model-lock" status 2>/dev/null | tail -n +2 | grep -v '^$' | head -12 | sed 's/^/LOCK /'
+else
+  echo "LOCK_AVAILABLE=0"
+fi
 if command -v nvidia-smi >/dev/null 2>&1; then
   echo "GPU=$(nvidia-smi --query-gpu=name,utilization.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits | head -1)"
   echo "PROCS=$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits | tr '\n' ';' | head -c 300)"
@@ -231,11 +249,13 @@ def linux_report() -> dict:
         return {"host": REMOTE_HOST, "reachable": False, "error": repr(e)[:120]}
     if r.returncode != 0:
         return {"host": REMOTE_HOST, "reachable": False, "error": (r.stderr or "")[:200]}
-    kv, ports = {}, []
+    kv, ports, lock_lines = {}, [], []
     for line in r.stdout.splitlines():
         if line.startswith("PORT "):
             name, _, val = line[5:].partition("=")
             ports.append({"port": int(name), "http": val})
+        elif line.startswith("LOCK "):
+            lock_lines.append(line[5:].strip())
         elif "=" in line:
             k, _, v = line.partition("=")
             kv[k] = v.strip()
@@ -260,6 +280,8 @@ def linux_report() -> dict:
             "gpu": {"name": gpu_line.split(",")[0] if gpu_line else None, "util_pct": util,
                     "power_w": power, "compute_apps": kv.get("PROCS", "")},
             "ports": ports, "ollama_loaded": models, "busy": busy,
+            "llama": {8081: kv.get("LLAMA_8081") or "", 8082: kv.get("LLAMA_8082") or ""},
+            "locks": lock_lines, "lock_available": kv.get("LOCK_AVAILABLE") == "1",
             "last_used_hints": {("ollama:" + m["name"]): _minus_keepalive(m["expires_at"])
                                 for m in models if m.get("expires_at")}}
 
@@ -327,6 +349,7 @@ def main(argv=None) -> int:
                     print("    model in memory  %s   %s  (%s)" % (m["name"], "%.2f GB" % m["size_gb"], where))
                     print("    keeps itself     warm until %s, then unloads" % format_est(m.get("expires_at")))
                     print("                     = 5 min after its last request; any new request resets that clock")
+                    print("    how to call it   OpenAI-compatible API: %s/v1   model name: %s" % (p["base_url"], m["name"]))
             else:
                 print("  %-18s up      %s" % (p["name"], p["base_url"]))
                 print("    models           %s" % (", ".join(d.get("models") or []) or "none reported"))
@@ -356,13 +379,37 @@ def main(argv=None) -> int:
         print("  Ollama             %s  http://%s:11434" % ("up" if ports.get(11434) == "200" else "down",
                                                            REMOTE_HOST.split("@")[-1]))
         if ports.get(8801) == "200":
-            print("  OpenMausBot        up  http://%s:8801" % REMOTE_HOST.split("@")[-1])
+            print("  OpenMausBot        up  127.0.0.1:8801   (loopback only - NOT reachable from Windows)")
         for m in lin.get("ollama_loaded") or []:
             spill = m["size_gb"] - m["vram_gb"]
             where = "all on GPU" if spill < 0.15 else ("%.1f GB GPU + %.1f GB RAM" % (m["vram_gb"], spill))
             print("    model in memory  %-16s %.2f GB  (%s)" % (m["name"], m["size_gb"], where))
             print("    keeps itself     warm until %s, then unloads (5 min after last request)"
                   % format_est(m.get("expires_at")))
+            print("    how to call it   http://%s:11434/v1   model name: %s   (LAN-reachable)"
+                  % (REMOTE_HOST.split("@")[-1], m["name"]))
+        # native llama-server instances: one model per port, bound to loopback
+        for port, mid in sorted((lin.get("llama") or {}).items()):
+            up = ports.get(port) == "200"
+            label = ("qwen3-4b-instruct + 2 arith LoRAs, 32768 ctx" if port == 8081
+                     else "qwen3-4b-q4_k_m + 0.6b draft, 4096 ctx")
+            print("  llama-server :%d  %s  %s" % (port, "up  " if up else "down", label))
+            if up and mid:
+                print("    base URL          http://127.0.0.1:%d/v1   (LOOPBACK ONLY on gx10)" % port)
+                print("    reach it here     ssh -L %d:127.0.0.1:%d %s" % (port, port, REMOTE_HOST))
+                print("                      then call http://127.0.0.1:%d/v1" % port)
+                print("    model name        %s" % mid)
+                print("                      (one model per port; llama-server ignores an unknown name)")
+        locks = [l for l in (lin.get("locks") or []) if not l.lower().startswith("lock dir")]
+        if lin.get("lock_available"):
+            if any("BUSY" in l for l in locks):
+                print("  MODEL LOCKS  (gx10 ~/bin/model-lock; a BUSY model already has a writer)")
+                for l in locks:
+                    print("    " + l)
+            else:
+                print("  MODEL LOCKS        none held - every local model is free")
+        else:
+            print("  MODEL LOCKS        not installed on gx10 (~/bin/model-lock absent)")
         lg = lin.get("gpu") or {}
         if lg.get("name"):
             print("  GPU %-14s %d%% busy  .  %.0f W" % (lg["name"], int(lg.get("util_pct") or 0), float(lg.get("power_w") or 0)))
