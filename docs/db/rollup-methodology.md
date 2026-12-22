@@ -154,6 +154,43 @@ has 1,624 trades. Consequences:
 Dedupe is now mandatory, not optional: run it before quoting any frequency, any win rate, or any
 significance claim from this ledger.
 
+## Day-clustered significance (rb_v4_day_clustered)
+
+A per-trade t-stat assumes independent trades. These are not. The best pair by per-trade t is
+`VolumePriceConfirmationReversalStrategy`/MEMECOIN: 73 distinct trades, **all DOGEUSDT**, over **22 distinct
+days**. Treating those as 73 independent draws inflates t by roughly sqrt(73/22) = 1.8x.
+
+Method: collapse to one observation per `(symbol, day)` - that day's mean price-implied pnl inside the
+|pnl| <= 100% guard - then compute t over days. Days, not rows, are the sample.
+
+| strategy | uniq trades | t per trade | days | symbols | **t per day** | mean per day |
+|---|---:|---:|---:|---:|---:|---:|
+| VolumePriceConfirmationReversal (MEMECOIN) | 73 | 13.1 | 22 | 1 | **+5.26** | +2.305% |
+| VWAPDeviationRSI | 77 | 4.4 | 67 | 9 | **+4.55** | +2.520% |
+| prediction_market_consensus | 180 | 7.1 | 70 | 5 | **+4.36** | +1.034% |
+| CorrHmaTrend | 154 | 4.0 | 143 | 16 | **+3.96** | +1.942% |
+| VolumeProfileDeviation | 157 | 3.4 | 116 | 9 | **+3.60** | +0.613% |
+| BTCSPXCorrBreakdown | 73 | 2.9 | 64 | 9 | **+3.53** | +1.068% |
+| CorrZscoreExtreme | 89 | 3.4 | 88 | 14 | **+3.45** | +1.652% |
+| CorrRsiMomentum | 62 | 3.4 | 61 | 14 | **+3.39** | +2.589% |
+| StochasticMeanReversion | 73 | 3.5 | 69 | 9 | **+3.35** | +0.907% |
+| WilliamsRVolume | 40 | 3.2 | 39 | 9 | **+3.30** | +0.988% |
+| meta_strategy | 1,624 | 3.7 | **787** | **133** | **+3.26** | +0.434% |
+| CorrVwapReversion | 156 | 3.0 | 144 | 14 | **+3.14** | +1.030% |
+
+18 of the 25 net-positive pairs keep t > 2 after clustering. So the leaders are not an artefact of counting
+correlated entries as independent - but read the shape, not just the t:
+
+- `meta_strategy` is the only result with a genuinely broad base: **787 days and 133 symbols**. Its edge is
+  small (+0.434%/day) but it is the one number here that is not a handful of weeks on a handful of symbols.
+- `VolumePriceConfirmationReversal`/MEMECOIN has the highest t and the narrowest base: **one symbol, 22 days**.
+  That is a statement about DOGE in a particular quarter, not about the strategy.
+- Everything else sits between 39 and 174 days on 9-16 majors. Real-looking, still one market regime
+  (2026-08-18 to 2026-12-22, roughly four months).
+
+Rule added: report `t per day` beside `t per trade`, plus `days` and `symbols`. A high t on one symbol is
+a regime observation; a high t on 133 symbols over two years is an edge candidate.
+
 ## Chunking, because the host kills long scans
 
 A full-table `GROUP BY` over 27M+ rows dies at ~120 s (`2013 Lost connection`). Walk the primary
