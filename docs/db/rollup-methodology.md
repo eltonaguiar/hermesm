@@ -228,6 +228,71 @@ unpriced `ACTIVE` rows from one source are storage and I/O cost with zero analyt
 archiving `coinglass` rows older than the hold window would shrink the table by ~98% without losing a
 single resolvable trade - worth doing before any further scan.
 
+## Label integrity: the labels are sound, one of my queries was not
+
+`rb_pick_label_integrity` swept all 3.75M priceable `WON`/`LOST` rows and compared each row's label with the
+sign of the pnl recomputed from its own `entry_price`/`exit_price`:
+
+- **99.9714% agreement** - 1,071 disagreements in 3,750,254 rows; 91 rows with `|pnl| > 100%`.
+- Pooled: `LOST` mean **-3.109%**, `WON` mean **+5.072%**.
+
+That is a healthy ledger. **A claim I published before running this sweep was wrong:** I reported that
+"37.9% of LOST rows have a positive pnl". The query that produced it selected `status` without a `GROUP BY`,
+so MySQL returned an arbitrary status label for the entire filtered set, and 37.9% was simply the overall
+share of positive rows (i.e. the win rate). The real figure is ~0% by construction. The lesson is narrow and
+worth keeping: an aggregate query with an un-grouped dimension column is a fabrication with a plausible
+number attached, and it will pass every downstream sanity check that only looks at the value.
+
+## Extending the submitted set
+
+`results.json` selects, per asset class, three strategies net of a measured class-cost model. Eleven CRYPTO
+pairs pass both gates (t_day > 2.2, >= 45 days) and are **not** in it: VWAPDeviationRSI (net +2.183%, t_day 4.55),
+CorrHmaTrend (+1.822%, 3.96), VolumeProfileDeviation (+0.379%, 3.60), BTCSPXCorrBreakdown (+0.764%, 3.53),
+CorrZscoreExtreme (+1.552%, 3.45), CorrRsiMomentum (+2.481%, 3.39), StochasticMeanReversion (+0.803%, 3.35),
+meta_strategy (+0.262%, 3.26), CorrVwapReversion (+0.849%, 3.14), CorrVwapZscoreReversion (+1.175%, 3.11),
+WeekendDipBuy (+0.435%, 2.91).
+
+**One retraction inside the existing submission:** `forex_zscore_200d_fade` is selected as FOREX top-3, but
+after the `|pnl| <= 100%` guard removes two impossible rows it is **-0.591%/trade at t = -5.2**. Two rows in
+4M changed a sign. That is the whole argument for the guard.
+
+**Redundancy is real.** The `Corr*` family (CorrHmaTrend, CorrZscoreExtreme, CorrVwapReversion,
+CorrVwapZscoreReversion, CorrRsiMomentum) are one correlation idea in five costumes; adding all of them
+concentrates risk rather than diversifying it. Both external reviewers said this independently.
+
+## Cross-check: 2 models answered out of 6 attempted
+
+Six model surfaces were tried across two transports. BrowserOS neo (ChatPlayground panels 657/658/659) returned
+"The model's provider ran into a problem" on all three, 0 tokens in/out, credits refunded, in 39-69 ms. The
+FreeLLMAPI router 502'd `deepseek-v4.1-flash` (9 routed attempts: forbidden x3, rate_limited x3,
+out_of_credits, empty_completion, bad_request), `qwen/qwen3.8-27b` (11 attempts) and `mimo-v2.6-pro`
+(4 attempts), and returned 503 `no_providers_configured` for `inception/mercury-3`.
+
+Two answered: `nvidia:poolside/laguna-xs-2.1` (8.4 s) and `auto:fast` -> nemotron-3-nano-omni (30.9 s).
+
+- Both named the same top four: VWAPDeviationRSI, CorrHmaTrend, CorrZscoreExtreme, CorrRsiMomentum.
+- Both flagged the `Corr*` redundancy without prompting.
+- They split on `meta_strategy`: laguna ranked it inferior on net edge; auto:fast ranked it the more robust
+  of the two because 787 days across 133 symbols beats 60 days across 9. I agree with auto:fast - breadth
+  beats point estimate when the point estimate is one regime wide.
+
+Kill metrics they offered, recorded because a candidate without a falsifier is a story: VWAPDeviationRSI dies
+if its 30-day signal/market correlation falls below 0.4; CorrHmaTrend dies if its top-5 symbols' mean daily
+return goes negative over 30 days; CorrRsiMomentum dies if net falls below +1.5% in any 30-day window;
+CorrZscoreExtreme dies if net goes below zero.
+
+## Third-party check: CLAWSOFDOOM's own ledger
+
+The repo advertises 73%/68%/71% win rates. Its `docs/closed_picks.json` holds 729 closed trades: **40.9% win
+rate, -0.530%/trade, 298 TP / 431 SL, median -5.09%**. Independently, `at_local_picks` records
+`clawsofdoom/extreme_fear` at 39.8% WR and -0.715% across 569,737 priced rows. Two unrelated datasets agreeing
+to within 1.2 points of win rate is what makes both credible - and the README wrong.
+
+The design explains itself: TP is 1.5xATR against a 2xATR stop, so breakeven needs ~57% wins while the system
+delivers 41%. That is not a tuning problem. Two code defects worth not copying: `if tp_hit: ... elif sl_hit:`
+awards the win when a single 30-minute poll sees both levels, and `closed = closed[-1000:]` truncates the
+system's own history on every write, which is why 729 rows is all that survives.
+
 ## Chunking, because the host kills long scans
 
 A full-table `GROUP BY` over 27M+ rows dies at ~120 s (`2013 Lost connection`). Walk the primary
