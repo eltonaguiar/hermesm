@@ -1,0 +1,8 @@
+{
+ "kilo": [
+  "NUDGE: if you have not answered STEP K-REVIEW-R2 yet, do it now. The question is whether my four schema fixes are real or theatre: (A) does v_pick_latest_mark remove the mark-row weighting bias or merely relocate it, (B) keep derived columns with a drift view or drop them, (C) what must a constraint or trigger enforce that currently relies on discipline, (D) next single defect, (E) which fix was theatre. Answer numbered, no praise, then reply STEP DONE. One command per step."
+ ],
+ "zoo": [
+  "NUDGE: if you have not answered STEP Z-REVIEW-R2 yet, do it now. Four questions: (A) with one row per pick enforced by v_pick_latest_mark, is a win rate over v_pick_level still biased by unequal holding periods and what is the correct estimator, (B) does scoring at the LAST mark favour picks that outlived the window and how should terminal SL_HIT or TP_HIT be treated, (C) what fields would turn screened_candidate into a usable null distribution instead of decoration, (D) are your loss_rate_upper and expectancy_worst_bps reproducible given pick-level membership is not stored. Reply STEP DONE."
+ ]
+}

@@ -1,0 +1,8 @@
+{
+ "zoo": [
+  "STEP Z-DONE: three short items. (1) In zoocode/ANALYST_TRACK_RECORD_PLAN.md label n=41 and n=500 and the 22:1 ratio as ASSUMED placeholders, because the owner supplied only the two hit rates and no sample sizes - ghcopilot caught this and it applies to your document too. (2) Paste the sha256 of your action ledger file, plus mean win and mean loss in basis points. (3) State plainly whether ordering by worst-case expectancy (expectancy_worst_bps) resolves your TAIL-vs-BORING counterexample or merely moves it, since your own case had TAIL at -129.16 bp worst case and BORING at +26.46 bp, so ordering by the worst case puts BORING first. One command per step. Reply STEP DONE."
+ ],
+ "copilot": [
+  "STEP C-COMMIT: you have 9 changed files under 42_HARVEST_UPGRADE_2026-11-24/ghcopilot/ that are not on main yet: ANALYST_SCORECARD_SPEC.md, crowd_layer.py, CROWD.md, lookthrough_consensus.py, LOOKTHROUGH.md, README.md. Commit them with explicit paths only, never git add -A, then push and paste the commit sha. Do not touch docs/index.html. If a file cannot be pushed, say which and why rather than dropping it silently."
+ ]
+}

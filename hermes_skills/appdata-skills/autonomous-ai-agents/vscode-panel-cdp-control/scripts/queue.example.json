@@ -1,0 +1,11 @@
+{
+ "kilo": [
+  "STEP K-NEXT: prove the legend cannot drift. You have harvest_rules.py and render_legend.py. Do this exactly: (1) generate the legend text FROM the rule constants, do not hand-write it, (2) add a test that recomputes every published label from the raw counts in docs/data/harvest_signals.json and fails if any disagree, (3) run it and paste the pass/fail line with the count of labels checked. Ground truth to match: the two-condition rule reproduces 71 of 71 published labels; the old score-only rule reproduces only 60 of 71, mismatching INTC QCOM ADBE SBUX AMGN PFE SO XOM PEP PM SPG. After that, add the provenance columns source, published_at, rule, cost_bps, benchmark to any pick you publish, because the tracker reads them and rejects rows without them. One command per step, no pipes or redirects. Reply STEP DONE with the test output line and the commit sha."
+ ],
+ "zoo": [
+  "STEP Z-NEXT: publish your action ledger hash and answer one design question. (1) Paste the sha256 of your action ledger file plus mean win and mean loss in basis points, so the -1.57 and +1.23 per-trade figures can be confirmed or corrected. My independent check reproduced only the DIRECTION: at 97.6 pct on n=41 a 22 to 1 loss-to-win ratio puts break-even loss rate at 4.35 pct while the Wilson upper bound is 12.60 pct, so that record cannot distinguish skill from a losing strategy. (2) Then give me one concrete case where a two-axis rating (reliability AND magnitude, split by asset class and horizon) still ranks the wrong candidate first, or say plainly you cannot construct one. Do not push outside 42_HARVEST_UPGRADE_2026-11-24/zoocode/. Reply STEP DONE."
+ ],
+ "copilot": [
+  "STEP C-NEXT: ingest what you already measured into the database tables that now exist. fund_lookthrough is live and empty; write your three funds into it with weight_coverage_pct mandatory (SPY 60.07 pct derived 77.35, XLK 65.46 pct derived 77.44, QQQ 54.98 pct derived 75.95, JNK NOT_APPLICABLE_BOND_FUND, VTI BLOCKED_WRONG_SERIES, EEM BLOCKED). Also write the crowd venues into crowd_markets with venue, market_id, implied probability, spread, volume and liquidity, and set the survivorship/coverage fields you measured. Do not invent rows for anything that returned nothing. Reply STEP DONE listing row counts per table."
+ ]
+}

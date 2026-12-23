@@ -1,0 +1,114 @@
+# Diagnostic probe workflow — copy, rename, adjust the target.
+#
+# Use when an external dependency (DB, FTP, API) fails from CI and you are about to theorise about
+# credentials, grants, IP allow-lists or geo-blocking. A probe returns facts in one dispatch instead of
+# several rounds of speculation. Two field lessons baked in:
+#   1. It reports the CALLER's identity (egress IP, DNS resolution, the 'user'@'<ip>' in an auth error),
+#      so the fix can name a real host instead of a range.
+#   2. It does NOT fail on a rejected login unless asked (expect_login=yes). A probe whose failing path
+#      exits 1 files itself in the fleet failure list as "<probe> failed" — a false alarm you created.
+#
+# It never prints a password: secrets go straight into env, and only OK/FAIL plus the server's own error
+# text is echoed.
+
+name: <Dependency> Connectivity Probe (self-hosted, fixed IP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_user:
+        description: Account to test
+        required: true
+        default: <user>
+      expect_login:
+        description: Fail the run when the login is rejected (diagnostics default to report-only)
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - 'no'
+          - 'yes'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    # A self-hosted runner gives a stable egress IP AND is reachable even when hosted runners are not.
+    # Note: a self-hosted runner behind the same NAT as your workstation shares one public IP — check
+    # that before proposing "move the job there" as an allow-list fix.
+    runs-on: [self-hosted, gx10]
+    timeout-minutes: 10
+    steps:
+      - name: Caller identity
+        run: |
+          echo "hostname: $(hostname)"
+          echo -n "egress public IP: "; curl -s --max-time 15 https://ifconfig.me; echo
+          echo -n "cloudflare trace: "; curl -s --max-time 15 https://cloudflare.com/cdn-cgi/trace | grep '^ip=' || true
+
+      - name: What this host resolves the target to
+        run: |
+          getent hosts <target.host> || echo "(getent: no result)"
+          python3 - <<'PYEOF'
+          import socket
+          try:
+              print("resolves to:", socket.gethostbyname("<target.host>"))
+          except Exception as e:
+              # gaierror here means the endpoint is GONE, not blocked — stop theorising about auth.
+              print("resolve failed:", e)
+          PYEOF
+
+      - name: TCP reachability
+        run: |
+          python3 - <<'PYEOF'
+          import socket, sys
+          try:
+              with socket.create_connection(("<target.host>", <port>), timeout=20) as s:
+                  print("TCP %s: OK (from %s)" % (<port>, s.getsockname()[0]))
+          except Exception as e:
+              print("TCP %s: FAIL %s" % (<port>, e))
+              sys.exit(1)
+          PYEOF
+
+      - name: Login attempt (prints OK/FAIL and the server's own error text)
+        env:
+          PASSWORD: ${{ secrets.<DB_OR_API_SECRET> }}
+          USER_NAME: ${{ inputs.target_user }}
+          EXPECT_LOGIN: ${{ inputs.expect_login }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, subprocess, sys
+          try:
+              # swap for the client the real code uses (pymysql, mysql.connector, requests, ftplib)
+              import mysql.connector as my
+          except ImportError:
+              subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--user",
+                              "mysql-connector-python"], check=False)
+              import mysql.connector as my
+
+          user = os.environ["USER_NAME"]
+          print("user=%s password_present=%s" % (user, bool(os.environ.get("PASSWORD"))))
+          try:
+              cn = my.connect(host="<target.host>", user=user,
+                              password=os.environ.get("PASSWORD", ""),
+                              database="<schema>", connection_timeout=20)
+              cur = cn.cursor()
+              # USER() = the host the CLIENT connected from; CURRENT_USER() = the GRANT that matched.
+              # CURRENT_USER() == user@'%' proves the grant is NOT host-scoped, so an auth failure on
+              # another host is the credential, not a missing GRANT.
+              cur.execute("SELECT USER(), CURRENT_USER()")
+              print("LOGIN: OK")
+              print("  USER()         = %s" % (cur.fetchone()[0],))
+              cn.close()
+              sys.exit(0)
+          except Exception as e:
+              print("LOGIN: FAIL")
+              print("  error: %s" % e)
+              print("")
+              print("  If the 'user'@'<ip>' in a 1045 names this runner's OWN public IP, the password is")
+              print("  wrong everywhere rather than the host being blocked.")
+              if os.environ.get("EXPECT_LOGIN", "no").strip().lower() == "yes":
+                  sys.exit(1)
+              print("::warning title=login rejected::%s was rejected; reporting only (expect_login=no)" % user)
+              sys.exit(0)
+          PYEOF

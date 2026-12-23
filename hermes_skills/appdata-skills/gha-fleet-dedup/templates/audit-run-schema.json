@@ -1,0 +1,25 @@
+{
+  "_about": "Shared JSON contract for READ-ONLY GHA audit fan-out. Put this schema and the dispatch-context snippet in EVERY audit subagent's task so all children return the same shape keyed by the exact handed-out slug. This is the antidote to (a) children keying by job/step name instead of slug, and (b) fabrication (uniform placeholder values) the parent cannot detect because the shape varies.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "results": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "slug": { "type": "string", "description": "EXACT slug passed to you in the task. Never a job/step name." },
+            "duration_min": { "type": "number" },
+            "uses_pip_cache": { "type": "boolean", "description": "setup-python cache: 'pip' OR actions/cache present in the workflow YAML." },
+            "masked_failures": { "type": "array", "items": { "type": "string" }, "description": "`|| echo ... failed` / `|| true` tails swallowing a real failure." },
+            "hidden_errors": { "type": "array", "items": { "type": "string" }, "description": "##[error]/traceback/exception under a success conclusion." },
+            "skipped_steps": { "type": "array", "items": { "type": "string" }, "description": "explicit skips, e.g. missing input/secret." }
+          },
+          "required": ["slug", "duration_min", "uses_pip_cache", "masked_failures", "hidden_errors", "skipped_steps"]
+        }
+      }
+    },
+    "required": ["results"]
+  },
+  "dispatch_context_snippet": "You are a READ-ONLY audit runner. Do NOT write any file, do NOT commit/push, do NOT touch git. ONLY run `gh run view <runid> -R eltonaguiar/findtorontoevents_antigravity.ca --log` and analyze. Key every result object by the EXACT <slug> I passed you, never by job/step name. If GitHub API returns 403 (rate limit), wait 30-60s and retry once; if it still fails, set that row's fields to the literal string \"rate-limited\" and say so, do NOT fill plausible defaults. Output strict JSON matching the schema. If you cannot pull a run's log, do not guess its duration/cache/errors - report rate-limited."
+}

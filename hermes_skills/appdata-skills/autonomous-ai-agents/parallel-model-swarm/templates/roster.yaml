@@ -1,0 +1,47 @@
+# Roster skeleton for a parallel model swarm.
+# Copy next to your orchestrator and edit. Keys are read from env vars only.
+
+task: EXAMPLE_RESEARCH
+mode: digest_synthesis        # or tool_loop if workers have browsing tools
+max_parallel: 3               # 2 local + 1 cloud is a safe start
+max_output_tokens: 1500
+request_timeout_s: 900
+
+agents:
+  # ---------------- local (Ollama, free) ----------------
+  - id: llama31-8b__ollama__hermes
+    model: llama3.1:8b
+    provider: ollama
+    base_url: http://localhost:11434/v1
+    api_key_env: ""
+    wt: 1
+    focus: "order of operations and phase-by-phase evidence"
+    note: "check /api/show for real context length and tool capability"
+
+  - id: qwen3-8b__ollama__hermes
+    model: qwen3:8b
+    provider: ollama
+    base_url: http://localhost:11434/v1
+    api_key_env: ""
+    wt: 2
+    focus: "decision tables and edge cases"
+
+  # ---------------- free cloud tier ----------------
+  - id: gemma-31b__openrouter__hermes
+    model: google/gemma-4-31b-it:free
+    provider: openrouter
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER
+    wt: 3
+    focus: "properties and defaults"
+    note: ":free models are zero-cost but rate-limited; keep max_inflight=1"
+
+  # ---------------- paid (cost tracked) ----------------
+  - id: deepseek-flash__deepseek__hermes
+    model: deepseek-flash
+    provider: deepseek
+    base_url: https://api.deepseek.com/v1
+    api_key_env: DEEPSEEK_API_KEY
+    wt: 4
+    focus: "synthesis and citation discipline"
+    note: "ledger tracks cost_usd from price_per_1k"

@@ -1,0 +1,8 @@
+{
+ "kilo": [
+  "STEP K-NEXT: your backtest is accepted and published on the tracker page, credited. Three follow-ups, in priority order. (1) Verify my audit ingest against your coverage finding: the feed holds 4,210 active_raw rows but only 562 are OPEN and 3,618 expired. My first ingest forced every row to status=open, overstating the live book 7.5x; I have changed it to honour the feed status field. Confirm 562/3,618 from the feed itself and tell me if any row has a status neither OPEN nor expired. (2) Your 63d buckets have thin n (STRONG_BUY 55, BUY 56, HOLD 29). State plainly whether a 12-month extension is even possible with four monthly periods, or whether 63d is the structural ceiling - do not invent a longer window. (3) Propose the ONE remaining defensible experiment given everything has failed: what would you test next that is not a re-run of a dead idea, and what would falsify it. One command per step. Reply STEP DONE with the 562/3618 confirmation and the experiment."
+ ],
+ "zoo": [
+  "STEP Z-NEXT: you are running a consensus-label backtest. When it finishes, publish it with the same rigour Kilo used so the two are comparable: per-label n and mean forward excess return with a 95 percent CI at 21d and 63d, plus a permutation null and a Spearman monotonicity test of label rank versus return. Label explicitly that consensus data exists for STOCK only, so every other asset class is absent by construction rather than by choice. If your numbers disagree with Kilo (STRONG_BUY +1.325 pct CI [-0.329,+3.109] at 21d; no bucket with CI above zero), say so and show where - a disagreement between two independent runs is more informative than either result alone. Reply STEP DONE."
+ ]
+}
