@@ -1846,6 +1846,468 @@ def _menu_action(action):
     input("\nPress Enter to return to menu...")
 
 
+# ---------- model swap for recent conversations (works while the gateway is stopped) ----------
+
+MODEL_SWAP_BACKUP_DIR = os.path.join(HERMES_HOME, "logs")
+# Slugs the live model picker shows for hermes's own providers (no "custom:" prefix).
+# A provider declared in config.yaml under one of these is an endpoint override for a
+# built-in, not a new custom endpoint (e.g. `nvidia:` + an alias using custom:nvidia).
+_BUILTIN_PROVIDERS = {
+    "nous", "openrouter", "kilocode", "ollama-cloud", "nvidia", "zai", "kimi-coding",
+    "deepseek", "xai", "anthropic", "openai", "gemini", "google", "groq", "mistral",
+    "ollama", "freellmapi", "pollinations", "g4f", "axforge", "tokenharbor", "gonkabroker",
+}
+
+
+def _routing_db():
+    import sqlite3
+    conn = sqlite3.connect(state_db_path(), timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def _load_model_catalog():
+    """(default_model, default_provider, [(provider_ref, model, base_url)]) from config.yaml.
+
+    Manual parse (no ruamel in the menu's interpreter): `providers:` entries become
+    custom:<name> unless the name is a built-in, and model.default is listed first.
+    """
+    default_model = default_provider = None
+    entries, seen = [], set()
+
+    def add(provider, model, base_url=""):
+        if not model:
+            return
+        if (provider, model) in seen:
+            if base_url:
+                for i, (p, m, b) in enumerate(entries):
+                    if (p, m) == (provider, model) and not b:
+                        entries[i] = (p, m, base_url)
+            return
+        seen.add((provider, model))
+        entries.append((provider, model, base_url))
+
+    try:
+        text = open(os.path.join(HERMES_HOME, "config.yaml"),
+                    encoding="utf-8", errors="replace").read()
+        lines = text.splitlines()
+    except OSError:
+        return default_model, default_provider, entries
+
+    def provider_ref(name):
+        """How hermes refers to a declared provider. A confirmed built-in slug stays bare;
+        anything else is 'custom:<name>' when the config says so, or by default."""
+        if name in _BUILTIN_PROVIDERS:
+            return name
+        if re.search(r"custom:%s\b" % re.escape(name), text):
+            return "custom:" + name
+        if re.search(r"provider:\s*[\"']?%s[\"']?\s*$" % re.escape(name), text, re.M):
+            return name
+        return "custom:" + name
+    section = ""
+    prov = None
+    prov_base = ""
+    prov_models = []
+    in_models = False
+
+    def flush():
+        nonlocal prov, prov_base, prov_models
+        if prov:
+            ref = provider_ref(prov)
+            for m in prov_models:
+                add(ref, m, prov_base)
+        prov, prov_base, prov_models = None, "", []
+
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if indent == 0:
+            flush()
+            section = raw.split(":", 1)[0].strip()
+            continue
+        key, _, val = raw.strip().partition(":")
+        val = val.split(" #", 1)[0].strip().strip('"').strip("'")
+        if section == "model":
+            if indent == 2 and key == "default":
+                default_model = val
+            elif indent == 2 and key == "provider":
+                default_provider = val
+        elif section == "providers":
+            if indent == 2:
+                flush()
+                prov = key
+                in_models = False
+            elif prov:
+                if indent == 4:
+                    in_models = key == "models"
+                    if key in ("api", "base_url") and val and not prov_base:
+                        prov_base = val
+                    elif key in ("model", "default_model") and val:
+                        prov_models.append(val)
+                elif in_models and indent >= 6:
+                    name = re.match(r"^(.*?):\s*(\{.*\}|)$", raw.strip())
+                    prov_models.append(name.group(1).strip() if name else key)
+    flush()
+    if default_model:
+        # Reuse a declared entry for the same model so the default is not listed twice.
+        prod = default_provider or ""
+        match = next(((p, b) for p, m, b in entries
+                      if m == default_model and p.split(":", 1)[-1] == prod.split(":", 1)[-1]), None)
+        if match:
+            add(match[0], default_model, match[1])
+        else:
+            add(prod, default_model)
+    return default_model, default_provider, entries
+
+
+def _recent_sessions(limit=25):
+    """Recent active sessions with their routing keys and persisted model overrides."""
+    rows = []
+    if not os.path.exists(state_db_path()):
+        return rows
+    import sqlite3
+    conn = _routing_db()
+    try:
+        sessions = conn.execute(
+            "SELECT id, title, display_name, source, model, started_at, last_activity_at "
+            "FROM sessions WHERE ended_at IS NULL ORDER BY last_activity_at DESC LIMIT ?",
+            (limit,)).fetchall()
+        routing = {}
+        try:
+            for key, entry_json in conn.execute("SELECT session_key, entry_json FROM gateway_routing"):
+                try:
+                    entry = json.loads(entry_json)
+                except ValueError:
+                    continue
+                sid = entry.get("session_id")
+                if not sid:
+                    continue
+                ov = entry.get("model_override") or {}
+                routing.setdefault(sid, []).append(
+                    (key, ov.get("model") or "", ov.get("provider") or "", ov.get("base_url") or ""))
+        except sqlite3.Error:
+            pass
+        for sid, title, dname, source, model, started, last in sessions:
+            rows.append({"id": sid, "title": title or dname or "", "source": source or "",
+                         "model": model or "", "last": last or started or 0,
+                         "routes": routing.get(sid, [])})
+    finally:
+        conn.close()
+    return rows
+
+
+def _fmt_ts(ts):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
+    except (TypeError, ValueError, OSError):
+        return "?"
+
+
+def _print_recent_sessions(rows):
+    print("\n-- Recent conversations (from the routing index) --")
+    print("  #   session                          platform      model                    override               last activity")
+    for i, r in enumerate(rows, start=1):
+        ov = r["routes"][0][1] if r["routes"] else ""
+        print("  %-3d %-32s %-13s %-24s %-22s %s" % (
+            i, r["id"][:32], r["source"][:13] or "-", (r["model"] or "-")[:24],
+            (ov or "(none)")[:22], _fmt_ts(r["last"])))
+    if not rows:
+        print("  (no active sessions)")
+    print("  (a '->' entry is set by /model; it survives restarts and beats config.yaml)")
+
+
+def _gui_available():
+    if os.name != "nt":
+        return False
+    return bool(_which_powershell())
+
+
+def _which_powershell():
+    import shutil
+    return shutil.which("powershell") or shutil.which("pwsh")
+
+
+def _gui_pick(title, items, columns):
+    """Pick rows in a real Windows PowerShell grid window; None when unavailable/cancelled."""
+    if not _gui_available() or not items:
+        return None
+    import tempfile
+    ps = _which_powershell()
+    tmp_in = os.path.join(tempfile.gettempdir(), "hermesm-gui-in-%d.json" % os.getpid())
+    tmp_out = os.path.join(tempfile.gettempdir(), "hermesm-gui-out-%d.json" % os.getpid())
+    try:
+        with open(tmp_in, "w", encoding="utf-8-sig") as fh:
+            json.dump(items, fh)
+        sel = ",".join(columns)
+        script = (
+            "$ErrorActionPreference='Stop';"
+            "$rows = Get-Content -Raw '%s' | ConvertFrom-Json;"
+            "$picked = $rows | Select-Object %s | Out-GridView -Title '%s' -PassThru -OutputMode Multiple;"
+            "@($picked) | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 '%s'"
+            % (tmp_in, sel, title.replace("'", "''"), tmp_out))
+        subprocess.run([ps, "-NoProfile", "-STA", "-Command", script], timeout=600)
+        if not os.path.exists(tmp_out):
+            return None
+        with open(tmp_out, encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        return [d for d in (data if isinstance(data, list) else [data]) if d]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    finally:
+        for p in (tmp_in, tmp_out):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _resolve_model_choice(choice, catalog, default_provider):
+    """(provider, model, base_url) for a catalog number, 'provider/model', or a bare model name."""
+    choice = (choice or "").strip()
+    if not choice:
+        return None
+    if choice.isdigit():
+        idx = int(choice) - 1
+        return catalog[idx] if 0 <= idx < len(catalog) else None
+    if "/" in choice:
+        prov_text, model = choice.split("/", 1)
+        for p, m, base in catalog:
+            if m == model and (p == prov_text or p.split(":", 1)[-1] == prov_text):
+                return p, m, base
+    for p, m, base in catalog:  # exact model id, current provider preferred
+        if m == choice and (not default_provider or p == default_provider):
+            return p, m, base
+    for p, m, base in catalog:
+        if m == choice:
+            return p, m, base
+    return None
+
+
+def _stop_gateway_for_swap(assume_yes=False):
+    """The gateway rewrites the routing index, so it must be down for a swap to stick."""
+    if not port_is_listening(API_PORT):
+        return True
+    print("\n[!] The Hermes gateway is running on %d and rewrites the routing index." % API_PORT)
+    print("    A swap written under it would be overwritten.")
+    if not assume_yes:
+        try:
+            ans = input("    Stop the gateway now and continue? [y/N] ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in ("y", "yes"):
+            print("Cancelled -- nothing changed.")
+            return False
+    rc, out = _run_capture(["hermes", "gateway", "stop"], timeout=180)
+    print((out or "").strip()[-500:])
+    ok = wait_for_port_closed(API_PORT, timeout=90)
+    print("[OK] Gateway stopped." if ok else "[X] Gateway still listening on %d." % API_PORT)
+    return ok
+
+
+def _apply_model_swap(session_ids, model, provider, base_url, assume_yes=False, dry_run=False):
+    """Set model_override on every gateway_routing row naming *session_ids*."""
+    override = {k: v for k, v in (("model", model), ("provider", provider), ("base_url", base_url)) if v}
+    conn = _routing_db()
+    try:
+        plan = []
+        for key, entry_json, updated in conn.execute(
+                "SELECT session_key, entry_json, updated_at FROM gateway_routing"):
+            try:
+                entry = json.loads(entry_json)
+            except ValueError:
+                continue
+            if entry.get("session_id") in session_ids:
+                old = (entry.get("model_override") or {}).get("model") or ""
+                plan.append((key, entry, updated, old))
+        if not plan:
+            print("\n[!] No routing entry names the selected session(s).")
+            print("    (A session with no gateway route has no persisted /model override to set;")
+            print("     it will use config.yaml's model.default when resumed.)")
+            return False
+        print("\n-- Planned swaps --")
+        print("  override: %s" % ", ".join("%s=%s" % kv for kv in override.items()))
+        for key, _entry, _updated, old in plan:
+            print("  %s  %s -> %s" % (key, old or "(default)", model))
+        if dry_run:
+            print("\n(dry run: nothing written)")
+            return True
+        if not assume_yes:
+            try:
+                ans = input("\nApply to %d routing entr%s? [y/N] " % (
+                    len(plan), "y" if len(plan) == 1 else "ies")).strip().lower()
+            except EOFError:
+                ans = ""
+            if ans not in ("y", "yes"):
+                print("Cancelled -- nothing changed.")
+                return False
+        os.makedirs(MODEL_SWAP_BACKUP_DIR, exist_ok=True)
+        backup = os.path.join(MODEL_SWAP_BACKUP_DIR, "model-swap-backup-%s.json" % time.strftime("%Y%m%dT%H%M%S"))
+        with open(backup, "w", encoding="utf-8") as fh:
+            json.dump({key: entry for key, entry, _u, _o in plan}, fh, indent=2)
+        print("  Backup of the old rows: %s" % backup)
+        now = time.time()
+        for key, entry, _updated, _old in plan:
+            entry["model_override"] = dict(override)
+            conn.execute("UPDATE gateway_routing SET entry_json=?, updated_at=? WHERE session_key=?",
+                         (json.dumps(entry, separators=(",", ":")), now, key))
+        conn.commit()
+        print("[OK] %d routing entr%s updated (state.db is the primary index; sessions.json is a"
+              " legacy mirror the gateway rewrites)." % (len(plan), "y" if len(plan) == 1 else "ies"))
+        print("     Undo with: hermesm swap-model --restore \"%s\"" % backup)
+        return True
+    finally:
+        conn.close()
+
+
+def _restore_model_swap(backup_path):
+    if not os.path.exists(backup_path):
+        print("[X] Backup not found: %s" % backup_path)
+        return False
+    with open(backup_path, encoding="utf-8") as fh:
+        saved = json.load(fh)
+    if not isinstance(saved, dict) or not saved:
+        print("[X] Backup is empty or malformed.")
+        return False
+    if not _stop_gateway_for_swap(assume_yes=False):
+        return False
+    conn = _routing_db()
+    try:
+        n = 0
+        for key, entry in saved.items():
+            conn.execute("UPDATE gateway_routing SET entry_json=?, updated_at=? WHERE session_key=?",
+                         (json.dumps(entry, separators=(",", ":")), time.time(), key))
+            n += 1
+        conn.commit()
+        print("[OK] Restored %d routing entr%s from %s" % (n, "y" if n == 1 else "ies", backup_path))
+        return True
+    finally:
+        conn.close()
+
+
+def _offer_gateway_restart():
+    if port_is_listening(API_PORT):
+        return
+    try:
+        ans = input("\nStart the gateway again now? [Y/n] ").strip().lower()
+    except EOFError:
+        ans = ""
+    if ans in ("", "y", "yes"):
+        rc, out = run_gateway_detached(gateway_cmd_parts(["gateway", "start"]),
+                                      os.path.join(HERMES_HOME, "logs", "menu-gateway.log"), timeout=120)
+        if wait_for_port_listening(API_PORT, timeout=60):
+            print("[OK] Gateway listening again on %d." % API_PORT)
+        else:
+            print("[!] Gateway not listening yet -- check %s" % os.path.join(HERMES_HOME, "logs", "menu-gateway.log"))
+
+
+def run_model_swap(list_only=False, dry_run=False, model=None, session_ids=None,
+                   assume_yes=False, restore=None, gui=None):
+    """Swap the persisted model of recent conversations; works with the gateway stopped.
+
+    Writes the same model_override the gateway's /model writes (model/provider/base_url
+    in gateway_routing), so a resume picks it up after a restart.
+    """
+    if restore:
+        return _restore_model_swap(restore)
+    rows = _recent_sessions()
+    _print_recent_sessions(rows)
+    if list_only:
+        return True
+    if not rows:
+        return False
+
+    # --- pick sessions ---
+    if session_ids:
+        by_id = {r["id"]: r for r in rows}
+        picked = [by_id[s] for s in session_ids if s in by_id]
+        missing = [s for s in session_ids if s not in by_id]
+        for s in missing:
+            print("[!] Not in the recent list: %s" % s)
+        if not picked:
+            return False
+    elif not sys.stdin.isatty():
+        print("\n[!] No --sessions given and stdin is not a terminal.")
+        return False
+    else:
+        picked = None
+        use_gui = gui if gui is not None else _gui_available()
+        if use_gui:
+            items = [{"n": i, "session": r["id"], "platform": r["source"],
+                      "model": r["model"], "override": r["routes"][0][1] if r["routes"] else "",
+                      "last": _fmt_ts(r["last"])} for i, r in enumerate(rows, start=1)]
+            picked_items = _gui_pick("Pick conversation(s) to re-model", items,
+                                     ["n", "session", "platform", "model", "override", "last"])
+            if picked_items:
+                picked = [rows[int(it["n"]) - 1] for it in picked_items if str(it.get("n", "")).isdigit()]
+        if picked is None:
+            try:
+                raw = input("\nSessions to change (numbers, comma separated; Enter = 1) : ").strip()
+            except EOFError:
+                return False
+            raw = raw or "1"
+            picked = []
+            for part in raw.split(","):
+                part = part.strip()
+                if part.isdigit() and 1 <= int(part) <= len(rows):
+                    picked.append(rows[int(part) - 1])
+        if not picked:
+            print("Nothing selected.")
+            return False
+
+    # --- pick model ---
+    default_model, default_provider, catalog = _load_model_catalog()
+    chosen = None
+    if model:
+        chosen = _resolve_model_choice(model, catalog, default_provider)
+        if chosen is None:
+            base = next((b for p, _m, b in catalog if p == default_provider and b), "")
+            chosen = (default_provider or "", model, base)
+    else:
+        print("\n-- Available models (config.yaml providers) --")
+        for i, (p, m, _b) in enumerate(catalog, start=1):
+            print("  %-4d %-28s %s" % (i, p, m))
+        if not catalog:
+            print("  (none parsed from config.yaml -- type provider/model)")
+        print("  Tip: type a number, 'provider/model', or any model id.")
+        use_gui = (gui if gui is not None else _gui_available()) and catalog
+        if use_gui:
+            items = [{"n": i, "provider": p, "model": m} for i, (p, m, _b) in enumerate(catalog, start=1)]
+            picked_items = _gui_pick("Pick the new model", items, ["n", "provider", "model"])
+            if picked_items:
+                it = picked_items[0]
+                if str(it.get("n", "")).isdigit():
+                    chosen = catalog[int(it["n"]) - 1]
+        if chosen is None:
+            try:
+                raw = input("\nNew model (number or provider/model) : ").strip()
+            except EOFError:
+                return False
+            chosen = _resolve_model_choice(raw, catalog, default_provider)
+            if chosen is None and raw:
+                print("[!] Not in the catalog -- using provider '%s' and its configured base_url."
+                      % (default_provider or "(unset)"))
+                base = next((b for p, _m, b in catalog if p == default_provider and b), "")
+                chosen = (default_provider or "", raw, base)
+        if chosen is None:
+            print("No model chosen.")
+            return False
+
+    provider, model_id, base_url = chosen
+    was_running = port_is_listening(API_PORT)
+    if not _stop_gateway_for_swap(assume_yes=assume_yes):
+        return False
+    ok = _apply_model_swap({r["id"] for r in picked}, model_id, provider, base_url,
+                           assume_yes=assume_yes, dry_run=dry_run)
+    if ok and was_running and not dry_run:
+        _offer_gateway_restart()
+    return ok
+
+
+def model_swap_menu():
+    _menu_action(lambda: run_model_swap())
+
+
 def provider_status_menu():
     _menu_action(show_provider_status)
 
@@ -1952,6 +2414,23 @@ def main():
         if command in ("pm-doctor", "pmdoctor", "pmdoc"):
             repair = any(a in ("--repair", "-r") for a in args[1:])
             raise SystemExit(0 if run_pm_doctor(repair=repair) else 1)
+        if command in ("swap-model", "swapmodel", "re-model", "remodel"):
+            rest = args[1:]
+            sessions = None
+            for i, a in enumerate(rest):
+                if a == "--sessions" and i + 1 < len(rest):
+                    sessions = [s.strip() for s in rest[i + 1].split(",") if s.strip()]
+            model_arg = next((rest[i + 1] for i, a in enumerate(rest) if a == "--model" and i + 1 < len(rest)), None)
+            restore = next((rest[i + 1] for i, a in enumerate(rest) if a == "--restore" and i + 1 < len(rest)), None)
+            gui = None
+            if "--gui" in rest:
+                gui = True
+            elif "--no-gui" in rest:
+                gui = False
+            raise SystemExit(0 if run_model_swap(
+                list_only="--list" in rest, dry_run="--dry-run" in rest, model=model_arg,
+                session_ids=sessions, assume_yes=any(a in ("-y", "--yes") for a in rest),
+                restore=restore, gui=gui) else 1)
         if command in ("purge", "purge-sessions", "purge-generated"):
             yes = any(a in ("-y", "--yes") for a in args[1:])
             raise SystemExit(0 if purge_generated_sessions(assume_yes=yes) else 1)
@@ -2103,6 +2582,11 @@ def main():
             "label": "Run hermes pm doctor (re-hash PM tools vs recorded digests)",
             "cmd": "hermesm pm-doctor  (hermes pm doctor; read-only, ~10-60 s)",
             "handler": pm_doctor_menu,
+        },
+        {
+            "label": "Swap model for recent conversation(s) (also with the gateway stopped)",
+            "cmd": "hermesm swap-model [--list] [--dry-run] [--model M] [--sessions ID,..] [-y] [--restore FILE] [--gui|--no-gui]",
+            "handler": model_swap_menu,
         },
         {
             "label": "Purge generated sessions (cron/subagent/kanban, keeps chats)",

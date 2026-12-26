@@ -177,6 +177,40 @@ not clear it. Removing the two files brings no guarantee either: the digest with
 `!<symlink>` placeholder files: `etc/mtab`, `usr/bin/cygcheck.exe`, `usr/bin/msys-2.0.dll`,
 `usr/bin/profiler.exe`, `usr/bin/strace.exe`).
 
+## Swapping a conversation's model while the gateway is stopped (`hermesm swap-model`)
+
+`hermesm swap-model` (menu: "Swap model for recent conversation(s)") changes the model a
+recent conversation resumes on. It reads the recently active sessions from the routing index
+(`gateway_routing` in `state.db`, the primary copy; `sessions/sessions.json` is a legacy
+mirror) and writes the same `model_override` (`model`, `provider`, `base_url`) that the
+gateway's `/model` command writes, so the override survives restarts and outranks
+`config.yaml`'s `model.default`.
+
+Why it stops the gateway: the running gateway keeps the routing index in memory and rewrites
+it, so a swap written underneath it is lost. The command offers to stop the gateway first
+(`hermes gateway stop`, waits for port 8642 to close) and offers to start it again after.
+
+Usage:
+
+```
+hermesm swap-model                       # grid picker (Windows Out-GridView) or console
+hermesm swap-model --list               # list recent conversations + current override
+hermesm swap-model --sessions <id>,<id> --model <number|provider/model|model> --dry-run
+hermesm swap-model --restore "<logs/model-swap-backup-...json>"
+```
+
+Details:
+
+- Model choices come from `config.yaml`: every `providers:` entry's models (custom endpoints
+  as `custom:<name>` from their `api`/`base_url`, built-ins such as `nous` or `ollama` bare),
+  plus `model.default`. You can also type any model id; unknown ids keep the default
+  provider and its configured `base_url`.
+- Each write first saves the old rows to `logs/model-swap-backup-<ts>.json`; `--restore`
+  puts them back (gateway stopped for that too).
+- A session with no routing entry (never routed through the gateway) cannot receive a
+  persisted override; it uses `model.default` when resumed.
+- `--gui` forces the PowerShell grid window, `--no-gui` the console, `-y` skips the prompts.
+
 ## Disk report and safe prunes (`hermesm disk`)
 
 Sizes measured 2026-12-12 (about 24 GB total): `cache/scratch` 10.4 GB, `tools` 3.2 GB

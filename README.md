@@ -41,6 +41,10 @@ hermesm health                   # read-only store/log snapshot (~10s)
 hermesm doctor                    # run hermes doctor (4-6 min, buffered)
 hermesm pm-doctor                 # re-hash installed PM tools vs recorded digests (read-only, ~20s)
 hermesm pm-doctor --repair        # same, plus evict corrupt uv cache entries
+hermesm swap-model               # re-model recent conversation(s): grid picker (GUI) or console
+hermesm swap-model --list        # just list recent conversations and their persisted model override
+hermesm swap-model --sessions 20261210_162320_9b357b0e --model subq-savant-latest --dry-run
+hermesm swap-model --restore "<backup json>"   # undo a swap from the backup it wrote
 hermesm update-doctor            # is an update stuck/owed? stage, marker, stack, stamp
 hermesm update-doctor --fix --yes    # recover: kill the stuck tail, finish it, relaunch
 hermesm disk                     # bounded HERMES_HOME size report (~90s)
@@ -104,6 +108,15 @@ hermesm --help
   entries (nothing installed is deleted). A common `✗` is `git: realized bytes do not match
   recorded digest`, because Git for Windows rewrites `etc/hosts` and `etc/mtab` at runtime; fix
   by reinstalling that tool with `hermes pm install <name>`.
+- **Swap model for recent conversations** — `hermesm swap-model` (menu: "Swap model for
+  recent conversation(s)"). Lists the recently active sessions from the gateway routing index
+  and sets the same per-session `model_override` the gateway's `/model` writes, so the choice
+  survives restarts and beats `config.yaml`. It works with the gateway **stopped**: the gateway
+  rewrites that index, so the command offers to stop it first (and to start it again after).
+  Picking is either a Windows PowerShell grid window (`Out-GridView`, `--gui`) or the console
+  (`--no-gui`); every write is backed up to `logs/model-swap-backup-<ts>.json` and can be undone
+  with `--restore`. A session with no routing entry (never routed through the gateway) has no
+  persisted override to set; it uses `model.default` when resumed.
 - **Hermes update doctor** — names the step an update is stuck in, instead of the last
   stage the build published. Reads `logs/desktop-update-handoff.log`, the
   `.hermes-update-in-progress` marker (and whether its pids are alive), every
