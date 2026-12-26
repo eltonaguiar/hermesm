@@ -1642,6 +1642,7 @@ def venv_sync_check(repair=False):
 
 
 DOCTOR_TIMEOUT = 900
+PM_DOCTOR_TIMEOUT = 600
 PURGE_SOURCES = ("cron", "subagent", "kanban")
 
 
@@ -1712,6 +1713,47 @@ def run_doctor():
     elif rc == 0:
         print("\n[OK] Doctor finished.")
     return rc == 0
+
+
+def run_pm_doctor(repair=False):
+    """Check the PM tool store against the lockfile (re-hashes every entry).
+
+    Read-only unless repair=True, and ``--repair`` only evicts corrupt uv
+    cache entries -- installed tools are never deleted or replaced here.
+    A 'realized bytes do not match recorded digest' line means a tool's
+    files changed after install (Git for Windows regenerates etc/hosts and
+    etc/mtab at runtime); reinstall with `hermes pm install <name>`.
+    """
+    print("\n-- Hermes PM doctor --")
+    print("  Re-hashes every installed PM tool entry against its recorded")
+    print("  digest. Read-only: finds drift, removes nothing.")
+    if repair:
+        print("  --repair: also evicts corrupt uv cache entries (re-fetched on use).")
+    print("  Takes 10-60 seconds; output is shown when it finishes.")
+    cmd = ["hermes", "pm", "doctor"]
+    if repair:
+        cmd.append("--repair")
+    print("  Launching: " + " ".join(cmd))
+    rc, out = _run_capture(cmd, timeout=PM_DOCTOR_TIMEOUT)
+    print(out or "(no output)")
+    lines = out.splitlines()
+    fails = [ln for ln in lines if "✗" in ln]
+    warns = [ln for ln in lines if ln.lstrip().startswith("?") and "not installed" not in ln]
+    if fails:
+        print("\n[!] PM doctor reported %d failure(s):" % len(fails))
+        for ln in fails:
+            print("    " + ln.strip())
+    if warns:
+        print("\n[!] PM doctor reported %d warning(s):" % len(warns))
+        for ln in warns:
+            print("    " + ln.strip())
+    if rc == 0 and not fails:
+        print("\n[OK] PM doctor finished -- every installed tool matches its recorded digest.")
+    return rc == 0
+
+
+def pm_doctor_menu():
+    _menu_action(lambda: run_pm_doctor(repair=False))
 
 
 def purge_generated_sessions(assume_yes=False):
@@ -1898,12 +1940,18 @@ def main():
             if sub[0].lower() in ("off", "halt"):
                 sub[0] = "stop"
             raise SystemExit(subprocess.run([sys.executable, script] + sub).returncode)
+        if command in ("wsl", "wsl-shutdown", "wslshutdown"):
+            yes = any(a in ("-y", "--yes") for a in args[1:])
+            raise SystemExit(0 if wsl_shutdown(assume_yes=yes, interactive_prompt=not yes) else 1)
         if command in ("ai", "ai-status", "local-ai", "models"):
             script = _local_script("ai_status.py")
             forwarded = [x for x in args[1:] if x.startswith("--") or x.isdigit()]
             raise SystemExit(subprocess.run([sys.executable, script] + forwarded).returncode)
         if command in ("doctor", "doc"):
             raise SystemExit(0 if run_doctor() else 1)
+        if command in ("pm-doctor", "pmdoctor", "pmdoc"):
+            repair = any(a in ("--repair", "-r") for a in args[1:])
+            raise SystemExit(0 if run_pm_doctor(repair=repair) else 1)
         if command in ("purge", "purge-sessions", "purge-generated"):
             yes = any(a in ("-y", "--yes") for a in args[1:])
             raise SystemExit(0 if purge_generated_sessions(assume_yes=yes) else 1)
@@ -1965,9 +2013,13 @@ def main():
             print("  venv-sync --fix        attempt in-place sync on the dev checkout")
             print("  status                 active model/provider, retention, state.db size, auth list")
             print("  doctor                 run hermes doctor (4-6 min, buffered output)")
+            print("  pm-doctor [--repair]   re-hash installed PM tools vs recorded digests")
+            print("                         (read-only; --repair evicts corrupt uv cache entries)")
             print("  purge [--yes]          delete cron/subagent/kanban sessions >1 day (keeps chats)")
             print("  freeze [start|stop|status]  control the FreezeWatch perf collector")
             print("                         and show the collector + snapshot task state")
+            print("  wsl [--yes]            show if WSL is running (distros + memory) and")
+            print("                         shut it down to free memory; --yes skips the prompt")
             print("  patch-mini [--dry-run] [--verify]  patch local mini-swe-agent so lone")
             print("                         UTF-16 surrogates do not crash it (issue #1116)")
             print("  optimize [-y]           stop the gateway, compact state.db")
@@ -2048,6 +2100,11 @@ def main():
             "handler": doctor_menu,
         },
         {
+            "label": "Run hermes pm doctor (re-hash PM tools vs recorded digests)",
+            "cmd": "hermesm pm-doctor  (hermes pm doctor; read-only, ~10-60 s)",
+            "handler": pm_doctor_menu,
+        },
+        {
             "label": "Purge generated sessions (cron/subagent/kanban, keeps chats)",
             "cmd": "hermesm purge [--yes]  (older than 1 day, archived included)",
             "handler": purge_menu,
@@ -2066,6 +2123,11 @@ def main():
             "label": "FreezeWatch - start / stop / status the freeze monitor",
             "cmd": "hermesm freeze [start|stop|status]  (PDH collector FreezeWatch + snapshot task)",
             "handler": freeze_menu,
+        },
+        {
+            "label": "WSL - check if running and shut down (frees memory)",
+            "cmd": "wsl --shutdown  (shows running distros + vmmemWSL memory, asks first)",
+            "handler": wsl_shutdown_menu,
         },
         {
             "label": "OpenHands Server Management (launch/stop/restart/status)",
@@ -2096,6 +2158,88 @@ def main():
     run_menu("Hermes Menu", items)
 
 
+
+
+def _wsl_running_distros():
+    """Return the list of running WSL distro names.
+
+    [] when WSL is installed but not running; None when wsl.exe is missing.
+    wsl.exe writes UTF-16LE on some builds, so NULs are stripped and the rest
+    is parsed line by line.
+    """
+    try:
+        res = subprocess.run(["wsl.exe", "--list", "--running", "--quiet"],
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=30)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        print("[!] Could not query WSL: %s" % exc)
+        return None
+    out = (res.stdout or "").replace("\x00", "")
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _vmmem_wsl_mb():
+    """Approximate memory (MB) held by the WSL VM host process, or None."""
+    try:
+        res = subprocess.run(["tasklist", "/FI", "IMAGENAME eq vmmemWSL", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=30)
+        total = 0
+        for row in (res.stdout or "").splitlines():
+            if "vmmemWSL" not in row:
+                continue
+            parts = [p.strip('"') for p in row.split('","')]
+            mem = parts[-1].replace(",", "").replace(" K", "").strip()
+            if mem.isdigit():
+                total += int(mem) // 1024
+        return total or None
+    except Exception:
+        return None
+
+
+def wsl_shutdown(assume_yes=False, interactive_prompt=True):
+    """Check whether WSL is running and offer to shut it down.
+
+    Returns True when WSL is not running or was shut down, False when the
+    user cancelled or the shutdown failed.
+    """
+    print("\n-- WSL CHECK / SHUTDOWN --")
+    names = _wsl_running_distros()
+    if names is None:
+        print("WSL is not available on this machine (wsl.exe not found) - nothing to do.")
+        return True
+    if not names:
+        print("WSL is not running - no action needed.")
+        return True
+    mem = _vmmem_wsl_mb()
+    print("WSL is running: %s" % ", ".join(names))
+    if mem:
+        print("Memory held by the WSL VM (vmmemWSL): about %d MB" % mem)
+    if interactive_prompt and not assume_yes:
+        answer = input("Shut WSL down now? All distros stop (saved state is kept). [y/N]: ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("Cancelled - WSL left running.")
+            return False
+    print("Running: wsl --shutdown")
+    try:
+        rc = subprocess.run(["wsl.exe", "--shutdown"], timeout=180).returncode
+    except Exception as exc:
+        print("[!] wsl --shutdown failed: %s" % exc)
+        return False
+    names_after = _wsl_running_distros() or []
+    if not names_after:
+        print("WSL shut down%s." % (" - freed about %d MB" % mem if mem else ""))
+        return True
+    print("WSL still reports running distros: %s (exit code %d)" % (", ".join(names_after), rc))
+    return False
+
+
+def wsl_shutdown_menu():
+    """Menu wrapper: check WSL and offer to shut it down."""
+    wsl_shutdown(interactive_prompt=True)
+    input("\nPress Enter to return to menu...")
 
 
 def freeze_menu():

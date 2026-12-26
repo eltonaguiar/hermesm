@@ -38,6 +38,9 @@ machine; see Restore below.
 ```
 hermesm                          # interactive menu
 hermesm health                   # read-only store/log snapshot (~10s)
+hermesm doctor                    # run hermes doctor (4-6 min, buffered)
+hermesm pm-doctor                 # re-hash installed PM tools vs recorded digests (read-only, ~20s)
+hermesm pm-doctor --repair        # same, plus evict corrupt uv cache entries
 hermesm update-doctor            # is an update stuck/owed? stage, marker, stack, stamp
 hermesm update-doctor --fix --yes    # recover: kill the stuck tail, finish it, relaunch
 hermesm disk                     # bounded HERMES_HOME size report (~90s)
@@ -95,6 +98,12 @@ hermesm --help
   `state.db` size/WAL/free pages, sessions and messages, the largest sessions (resume
   latency scales with them), today's writer-mutex/lock/timeout warnings from the logs, and a
   time-capped `cache/scratch` size. ~10 s.
+- **PM doctor** — `hermesm pm-doctor` (menu: "Run hermes pm doctor") runs `hermes pm doctor`:
+  re-hashes every installed PM tool entry against the digest recorded when it was installed and
+  prints a `✓`/`✗`/`?` line per tool. Read-only; `--repair` additionally evicts corrupt uv cache
+  entries (nothing installed is deleted). A common `✗` is `git: realized bytes do not match
+  recorded digest`, because Git for Windows rewrites `etc/hosts` and `etc/mtab` at runtime; fix
+  by reinstalling that tool with `hermes pm install <name>`.
 - **Hermes update doctor** — names the step an update is stuck in, instead of the last
   stage the build published. Reads `logs/desktop-update-handoff.log`, the
   `.hermes-update-in-progress` marker (and whether its pids are alive), every

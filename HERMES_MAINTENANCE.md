@@ -155,6 +155,28 @@ Windows rejects if any file in the directory is open/locked.
 
 **See GitHub issue #171462 for upstream tracking.**
 
+## Checking PM tool integrity (`hermesm pm-doctor`)
+
+`hermesm pm-doctor` (menu: "Run hermes pm doctor") runs `hermes pm doctor`: it re-hashes every
+installed entry in `%LOCALAPPDATA%\hermes\tools` and compares it with the digest recorded in
+`tools/facts.json`. Print lines are `✓` (matches), `✗` (mismatch or verification failure),
+`?` (optional tool not installed) and `-` (not applicable on this platform). Read-only;
+`hermesm pm-doctor --repair` forwards `--repair`, which only removes corrupt **uv cache**
+entries (installed tools are never deleted). Takes ~20 s here.
+
+Known warning on this host (2026-12-26): `✗ git: realized bytes do not match recorded digest`.
+The recorded digest is `2d29963103635e...` for `git-2.56.1+1-win32-x64`; the realized digest is
+`266a1c2edc40d76c...`. Exactly two files have mtimes after the 2026-10-26 install:
+`etc/hosts` (rewritten 2026-12-23, contains a Tailscale MagicDNS section) and `etc/mtab`
+(rewritten 2026-12-25 22:47 during an update, body `!<symlink>/proc/mounts`). `pm/store.py`
+`_tree_digest()` hashes every regular file's bytes, so the runtime regeneration breaks the match
+and `hermes pm doctor` stays red until git is reinstalled. `hermes pm install --tools-only` and
+`hermes pm repair` do not re-fetch an entry whose recorded facts are still current, so they do
+not clear it. Removing the two files brings no guarantee either: the digest without them
+(`0ebc139a2e188c95...`) still differs from the recorded one (the store also holds five
+`!<symlink>` placeholder files: `etc/mtab`, `usr/bin/cygcheck.exe`, `usr/bin/msys-2.0.dll`,
+`usr/bin/profiler.exe`, `usr/bin/strace.exe`).
+
 ## Disk report and safe prunes (`hermesm disk`)
 
 Sizes measured 2026-12-12 (about 24 GB total): `cache/scratch` 10.4 GB, `tools` 3.2 GB
