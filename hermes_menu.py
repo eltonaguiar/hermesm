@@ -9,6 +9,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 MSIX_PACKAGE = "NousResearchInc.HermesAgent"
@@ -2040,10 +2041,12 @@ def _gui_pick(title, items, columns):
         with open(tmp_in, "w", encoding="utf-8-sig") as fh:
             json.dump(items, fh)
         sel = ",".join(columns)
+        # -OutputMode already returns the picks; adding -PassThru is an ambiguous
+        # parameter set ("Parameter set cannot be resolved"), which aborted the grid.
         script = (
             "$ErrorActionPreference='Stop';"
             "$rows = Get-Content -Raw '%s' | ConvertFrom-Json;"
-            "$picked = $rows | Select-Object %s | Out-GridView -Title '%s' -PassThru -OutputMode Multiple;"
+            "$picked = $rows | Select-Object %s | Out-GridView -Title '%s' -OutputMode Multiple;"
             "@($picked) | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 '%s'"
             % (tmp_in, sel, title.replace("'", "''"), tmp_out))
         subprocess.run([ps, "-NoProfile", "-STA", "-Command", script], timeout=600)
@@ -2084,17 +2087,23 @@ def _resolve_model_choice(choice, catalog, default_provider):
     return None
 
 
-def _stop_gateway_for_swap(assume_yes=False):
-    """The gateway rewrites the routing index, so it must be down for a swap to stick."""
+def _stop_gateway_for_swap(assume_yes=False, confirm=None):
+    """The gateway rewrites the routing index, so it must be down for a swap to stick.
+
+    *confirm* is a callable(prompt) -> bool used instead of input() by the GUI hub."""
     if not port_is_listening(API_PORT):
         return True
     print("\n[!] The Hermes gateway is running on %d and rewrites the routing index." % API_PORT)
     print("    A swap written under it would be overwritten.")
     if not assume_yes:
-        try:
-            ans = input("    Stop the gateway now and continue? [y/N] ").strip().lower()
-        except EOFError:
-            ans = ""
+        prompt = "Stop the Hermes gateway on %d now and continue?" % API_PORT
+        if confirm is not None:
+            ans = "yes" if confirm(prompt) else ""
+        else:
+            try:
+                ans = input("    Stop the gateway now and continue? [y/N] ").strip().lower()
+            except EOFError:
+                ans = ""
         if ans not in ("y", "yes"):
             print("Cancelled -- nothing changed.")
             return False
@@ -2105,7 +2114,7 @@ def _stop_gateway_for_swap(assume_yes=False):
     return ok
 
 
-def _apply_model_swap(session_ids, model, provider, base_url, assume_yes=False, dry_run=False):
+def _apply_model_swap(session_ids, model, provider, base_url, assume_yes=False, dry_run=False, confirm=None):
     """Set model_override on every gateway_routing row naming *session_ids*."""
     override = {k: v for k, v in (("model", model), ("provider", provider), ("base_url", base_url)) if v}
     conn = _routing_db()
@@ -2133,11 +2142,16 @@ def _apply_model_swap(session_ids, model, provider, base_url, assume_yes=False, 
             print("\n(dry run: nothing written)")
             return True
         if not assume_yes:
-            try:
-                ans = input("\nApply to %d routing entr%s? [y/N] " % (
-                    len(plan), "y" if len(plan) == 1 else "ies")).strip().lower()
-            except EOFError:
-                ans = ""
+            prompt = "Apply the model override to %d routing entr%s?" % (
+                len(plan), "y" if len(plan) == 1 else "ies")
+            if confirm is not None:
+                ans = "yes" if confirm(prompt) else ""
+            else:
+                try:
+                    ans = input("\nApply to %d routing entr%s? [y/N] " % (
+                        len(plan), "y" if len(plan) == 1 else "ies")).strip().lower()
+                except EOFError:
+                    ans = ""
             if ans not in ("y", "yes"):
                 print("Cancelled -- nothing changed.")
                 return False
@@ -2160,7 +2174,7 @@ def _apply_model_swap(session_ids, model, provider, base_url, assume_yes=False, 
         conn.close()
 
 
-def _restore_model_swap(backup_path):
+def _restore_model_swap(backup_path, confirm=None):
     if not os.path.exists(backup_path):
         print("[X] Backup not found: %s" % backup_path)
         return False
@@ -2169,7 +2183,7 @@ def _restore_model_swap(backup_path):
     if not isinstance(saved, dict) or not saved:
         print("[X] Backup is empty or malformed.")
         return False
-    if not _stop_gateway_for_swap(assume_yes=False):
+    if not _stop_gateway_for_swap(assume_yes=False, confirm=confirm):
         return False
     conn = _routing_db()
     try:
@@ -2185,13 +2199,16 @@ def _restore_model_swap(backup_path):
         conn.close()
 
 
-def _offer_gateway_restart():
+def _offer_gateway_restart(confirm=None):
     if port_is_listening(API_PORT):
         return
-    try:
-        ans = input("\nStart the gateway again now? [Y/n] ").strip().lower()
-    except EOFError:
-        ans = ""
+    if confirm is not None:
+        ans = "y" if confirm("Start the Hermes gateway again now?") else "n"
+    else:
+        try:
+            ans = input("\nStart the gateway again now? [Y/n] ").strip().lower()
+        except EOFError:
+            ans = ""
     if ans in ("", "y", "yes"):
         rc, out = run_gateway_detached(gateway_cmd_parts(["gateway", "start"]),
                                       os.path.join(HERMES_HOME, "logs", "menu-gateway.log"), timeout=120)
@@ -2202,14 +2219,15 @@ def _offer_gateway_restart():
 
 
 def run_model_swap(list_only=False, dry_run=False, model=None, session_ids=None,
-                   assume_yes=False, restore=None, gui=None):
+                   assume_yes=False, restore=None, gui=None, confirm=None):
     """Swap the persisted model of recent conversations; works with the gateway stopped.
 
     Writes the same model_override the gateway's /model writes (model/provider/base_url
     in gateway_routing), so a resume picks it up after a restart.
     """
     if restore:
-        return _restore_model_swap(restore)
+        return _restore_model_swap(restore, confirm=confirm)
+    interactive = confirm is None
     rows = _recent_sessions()
     _print_recent_sessions(rows)
     if list_only:
@@ -2226,11 +2244,10 @@ def run_model_swap(list_only=False, dry_run=False, model=None, session_ids=None,
             print("[!] Not in the recent list: %s" % s)
         if not picked:
             return False
-    elif not sys.stdin.isatty():
-        print("\n[!] No --sessions given and stdin is not a terminal.")
-        return False
     else:
         picked = None
+        # The grid needs no terminal (the hub runs with stdin on DEVNULL), so try it
+        # before requiring a tty for the console prompt.
         use_gui = gui if gui is not None else _gui_available()
         if use_gui:
             items = [{"n": i, "session": r["id"], "platform": r["source"],
@@ -2240,7 +2257,10 @@ def run_model_swap(list_only=False, dry_run=False, model=None, session_ids=None,
                                      ["n", "session", "platform", "model", "override", "last"])
             if picked_items:
                 picked = [rows[int(it["n"]) - 1] for it in picked_items if str(it.get("n", "")).isdigit()]
-        if picked is None:
+        if picked is None and not (interactive and sys.stdin.isatty()):
+            print("\n[!] No --sessions given and no picker available (stdin is not a terminal).")
+            return False
+        if picked is None and interactive:
             try:
                 raw = input("\nSessions to change (numbers, comma separated; Enter = 1) : ").strip()
             except EOFError:
@@ -2278,7 +2298,7 @@ def run_model_swap(list_only=False, dry_run=False, model=None, session_ids=None,
                 it = picked_items[0]
                 if str(it.get("n", "")).isdigit():
                     chosen = catalog[int(it["n"]) - 1]
-        if chosen is None:
+        if chosen is None and interactive:
             try:
                 raw = input("\nNew model (number or provider/model) : ").strip()
             except EOFError:
@@ -2295,17 +2315,373 @@ def run_model_swap(list_only=False, dry_run=False, model=None, session_ids=None,
 
     provider, model_id, base_url = chosen
     was_running = port_is_listening(API_PORT)
-    if not _stop_gateway_for_swap(assume_yes=assume_yes):
+    if not _stop_gateway_for_swap(assume_yes=assume_yes, confirm=confirm):
         return False
     ok = _apply_model_swap({r["id"] for r in picked}, model_id, provider, base_url,
-                           assume_yes=assume_yes, dry_run=dry_run)
+                           assume_yes=assume_yes, dry_run=dry_run, confirm=confirm)
     if ok and was_running and not dry_run:
-        _offer_gateway_restart()
+        _offer_gateway_restart(confirm=confirm)
     return ok
 
 
 def model_swap_menu():
     _menu_action(lambda: run_model_swap())
+
+
+# ---------- command hub (GUI): every hermesm command in one window, live output ----------
+
+def _hub_entry(label, mode, argv, hint="", args=None, arg_hint=""):
+    """One hub command. mode: 'capture' (stream output inline), 'console' (real window
+    for interactive prompts), 'swap' (in-process model swap with grid pickers). args:
+    None, 'raw' (typed text appended) or 'file' (path picker, appended as --restore)."""
+    return {"label": label, "mode": mode, "argv": list(argv), "hint": hint,
+            "args": args, "arg_hint": arg_hint}
+
+
+def _hub_sections():
+    return [
+        ("Model swap", [
+            _hub_entry("Swap model (grid pickers)", "swap", ["swap-model"],
+                       "Lists recent conversations, picks in Windows grid windows, then asks before writing."),
+            _hub_entry("List recent conversations + overrides", "capture", ["swap-model", "--list", "--no-gui"],
+                       "Read-only listing of recent sessions and their persisted model override."),
+            _hub_entry("Undo a swap (restore backup)", "capture", ["swap-model"],
+                       "Restores the routing rows saved in a logs/model-swap-backup-*.json file.",
+                       args="file", arg_hint="backup json"),
+            _hub_entry("Swap model (console picker)", "console", ["swap-model", "--no-gui"],
+                       "The console picker in its own window (interactive prompts)."),
+        ]),
+        ("Gateway & desktop", [
+            _hub_entry("Run Hermes Dashboard", "console", ["dashboard"]),
+            _hub_entry("Restart Hermes Gateway (default)", "console", ["gateway", "restart"]),
+            _hub_entry("Restart Hermes Gateway (FORCE: kill all, interrupt sessions)", "console",
+                       ["gateway", "restart", "--force", "-y"]),
+            _hub_entry("Restart Hermes Gateway & Optimize Chats", "console", ["optimize", "-y"]),
+            _hub_entry("Restart Hermes Desktop App", "console", ["desktop-restart"]),
+            _hub_entry("Gateway status", "capture", ["gateway-status"]),
+            _hub_entry("HERMES - web server (let others talk) 127.0.0.1:8642", "console", ["web-server"]),
+        ]),
+        ("Diagnostics", [
+            _hub_entry("Run hermes doctor (4-6 min)", "capture", ["doctor"]),
+            _hub_entry("Run hermes pm doctor (PM tool digests)", "capture", ["pm-doctor"]),
+            _hub_entry("Update doctor (stuck/owed update)", "capture", ["update-doctor"]),
+            _hub_entry("Stall report (why is a chat stuck)", "capture", ["stalls"]),
+            _hub_entry("Health snapshot (state.db, locks, logs)", "capture", ["health"]),
+            _hub_entry("Provider / model / auth status", "capture", ["status"]),
+            _hub_entry("Local AI status (ports, models, busy)", "capture", ["ai"]),
+            _hub_entry("Disk report (HERMES_HOME size, ~90s)", "capture", ["disk"]),
+        ]),
+        ("Sessions & maintenance", [
+            _hub_entry("Purge generated sessions (cron/subagent/kanban)", "console", ["purge"]),
+            _hub_entry("Maintenance dry run (what would be archived)", "capture", ["maintenance", "--dry-run"]),
+            _hub_entry("Maintenance (archive old machine sessions)", "console", ["maintenance"]),
+            _hub_entry("Sessions discard (clear unknown_execution fence)", "console", ["sessions", "discard"],
+                       "Appends what you type, e.g. 20261210_162320_9b357b0e --yes", args="raw",
+                       arg_hint="<session> [--admission <id>] [--yes]"),
+            _hub_entry("Sessions prune (delete ended sessions older than N days)", "console",
+                       ["sessions", "prune"], "Appends what you type, e.g. 30 --yes", args="raw",
+                       arg_hint="<days> [--yes]"),
+        ]),
+        ("Services & tools", [
+            _hub_entry("Fix WhatsApp bridge (npm install errors)", "console", ["fix-whatsapp"]),
+            _hub_entry("Diagnose WhatsApp bridge", "capture", ["whatsapp", "diagnose"]),
+            _hub_entry("Check venv vs uv.lock sync", "capture", ["venv-sync"]),
+            _hub_entry("FreezeWatch start / stop / status", "console", ["freeze"]),
+            _hub_entry("WSL - check and shut down (frees memory)", "console", ["wsl"]),
+            _hub_entry("OpenHands server management", "console", ["openhands"]),
+            _hub_entry("Patch mini-swe-agent (lone-surrogate crash)", "console", ["patch-mini"]),
+            _hub_entry("pi model health", "capture", ["pi-models"]),
+        ]),
+        ("COMS & trading", [
+            _hub_entry("COMS dashboard (agent bus web UI)", "console", ["coms", "web"]),
+            _hub_entry("COMS summary", "capture", ["coms-check"]),
+            _hub_entry("Trading competition dashboard", "console", ["trading"]),
+        ]),
+    ]
+
+
+class _HubWriter:
+    """File-like stdout replacement that feeds the hub's output queue."""
+
+    def __init__(self, queue_):
+        self.queue = queue_
+
+    def write(self, text):
+        if text:
+            self.queue.put(("out", text))
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+class _HubApp:
+    """tkinter hub: command tree on the left, live console on the right."""
+
+    def __init__(self, root):
+        import queue as _queue
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+        self.tk = tk
+        self.messagebox = messagebox
+        self.root = root
+        self.queue = _queue.Queue()
+        self.by_item = {}
+        self.selected = None
+        self.proc = None
+        self.worker = None
+        self.confirm_event = None
+        self.confirm_answer = False
+        root.title("Hermes Menu Hub")
+        root.geometry("1180x760")
+        root.minsize(900, 560)
+
+        paned = ttk.PanedWindow(root, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=6, pady=(6, 0))
+        left = ttk.Frame(paned)
+        right = ttk.Frame(paned)
+        paned.add(left, weight=1)
+        paned.add(right, weight=3)
+
+        ttk.Label(left, text="Commands", font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=4)
+        tree_frame = ttk.Frame(left)
+        tree_frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tree_frame, show="tree", selectmode="browse")
+        tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=tree_scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        tree_scroll.pack(side="right", fill="y")
+        self.tree.tag_configure("section", font=("Segoe UI", 9, "bold"))
+        for section, entries in _hub_sections():
+            parent = self.tree.insert("", "end", text=section, open=True, tags=("section",))
+            for entry in entries:
+                item = self.tree.insert(parent, "end", text=entry["label"], tags=("cmd",))
+                self.by_item[item] = entry
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._on_select())
+
+        self.hint = ttk.Label(right, text="Pick a command on the left.", wraplength=760,
+                             justify="left", foreground="#444")
+        self.hint.pack(anchor="w", padx=4, pady=(0, 4))
+        self.argbar = ttk.Frame(right)
+        self.argbar.pack(fill="x", padx=4)
+        self.arg_label = ttk.Label(self.argbar, text="")
+        self.arg_var = tk.StringVar()
+        self.arg_entry = ttk.Entry(self.argbar, textvariable=self.arg_var)
+        self.browse_btn = ttk.Button(self.argbar, text="Browse...", command=self._browse)
+        self.arg_entry.bind("<Return>", lambda _e: self._run())
+
+        out_frame = ttk.Frame(right)
+        out_frame.pack(fill="both", expand=True, pady=4)
+        self.out = tk.Text(out_frame, wrap="word", font=("Consolas", 9), background="#111",
+                           foreground="#ddd", insertbackground="#ddd", state="disabled")
+        out_scroll = ttk.Scrollbar(out_frame, orient="vertical", command=self.out.yview)
+        self.out.configure(yscrollcommand=out_scroll.set)
+        self.out.pack(side="left", fill="both", expand=True)
+        out_scroll.pack(side="right", fill="y")
+
+        bar = ttk.Frame(root)
+        bar.pack(fill="x", padx=6, pady=6)
+        self.run_btn = ttk.Button(bar, text="Run", command=self._run)
+        self.run_btn.pack(side="left")
+        self.console_btn = ttk.Button(bar, text="Open in console", command=self._run_console)
+        self.console_btn.pack(side="left", padx=(6, 0))
+        self.stop_btn = ttk.Button(bar, text="Stop", command=self._stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Clear", command=self._clear).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Copy output", command=self._copy).pack(side="left", padx=(6, 0))
+        self.status = ttk.Label(bar, text="Ready.", foreground="#555")
+        self.status.pack(side="right")
+        root.protocol("WM_DELETE_WINDOW", self._close)
+        root.after(80, self._pump)
+
+    # --- widgets ---
+    def _append(self, text):
+        at_end = self.out.yview()[1] >= 0.999
+        self.out.configure(state="normal")
+        self.out.insert("end", text)
+        self.out.configure(state="disabled")
+        if at_end:
+            self.out.see("end")
+
+    def _clear(self):
+        self.out.configure(state="normal")
+        self.out.delete("1.0", "end")
+        self.out.configure(state="disabled")
+
+    def _copy(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.out.get("1.0", "end-1c"))
+
+    def _show_args(self, show, label):
+        self.arg_label.pack_forget()
+        self.arg_entry.pack_forget()
+        self.browse_btn.pack_forget()
+        if not show:
+            return
+        self.arg_label.configure(text=label or "Args:")
+        self.arg_label.pack(side="left")
+        self.arg_entry.pack(side="left", fill="x", expand=True, padx=4)
+        if self.selected and self.selected["args"] == "file":
+            self.browse_btn.pack(side="left")
+
+    def _on_select(self):
+        self.selected = self.by_item.get(self.tree.focus())
+        if not self.selected:
+            self.hint.configure(text="Pick a command on the left.")
+            self._show_args(False, "")
+            return
+        self.hint.configure(text="%s\n%s" % (self.selected["label"], self.selected["hint"] or ""))
+        self._show_args(bool(self.selected["args"]), self.selected["arg_hint"])
+
+    def _browse(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            title="Pick a model-swap backup",
+            initialdir=MODEL_SWAP_BACKUP_DIR if os.path.isdir(MODEL_SWAP_BACKUP_DIR) else None,
+            filetypes=[("JSON", "*.json"), ("All files", "*.*")])
+        if path:
+            self.arg_var.set(path)
+
+    # --- running ---
+    def _entry_argv(self):
+        if not self.selected:
+            return None, None
+        extra = self.arg_var.get().strip()
+        argv = list(self.selected["argv"])
+        if extra and self.selected["args"] == "raw":
+            argv += extra.split()
+        return self.selected, argv
+
+    def _busy(self):
+        return (self.proc is not None and self.proc.poll() is None) or (
+            self.worker is not None and self.worker.is_alive())
+
+    def _run(self):
+        if self._busy():
+            self.status.configure(text="A command is still running (Stop first).")
+            return
+        entry, argv = self._entry_argv()
+        if not entry:
+            self.status.configure(text="Pick a command first.")
+            return
+        if entry["mode"] == "console":
+            return self._run_console()
+        pre = []
+        if entry["args"] == "file":
+            path = self.arg_var.get().strip()
+            if not path:
+                self.status.configure(text="Pick a backup file (Browse...) first.")
+                return
+            pre = ["--restore", path]
+        self._append("\n=== %s ===\n" % entry["label"])
+        self.run_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.status.configure(text="Running: %s" % entry["label"])
+        if entry["mode"] == "swap":
+            self.worker = threading.Thread(target=self._worker_swap, daemon=True)
+        else:
+            self.worker = threading.Thread(target=self._worker_capture, args=(argv + pre,), daemon=True)
+        self.worker.start()
+
+    def _console_bat(self, label, cmdline):
+        import tempfile
+        bat = os.path.join(tempfile.gettempdir(), "hermesm-hub-%d-%d.bat" % (os.getpid(), time.time() * 1000 % 100000))
+        safe_label = label.encode("ascii", "replace").decode()
+        with open(bat, "w", encoding="ascii", errors="replace", newline="\r\n") as fh:
+            fh.write("@echo off\r\n")
+            fh.write("title Hermes: %s\r\n" % safe_label)
+            fh.write('set "HERMES_HOME=%s"\r\n' % HERMES_HOME)
+            fh.write(cmdline + "\r\n")
+            fh.write("echo.\r\necho [hermesm hub] exit code %ERRORLEVEL%\r\npause\r\n")
+        return bat
+
+    def _run_console(self):
+        entry, argv = self._entry_argv()
+        if not entry:
+            return
+        extra = self.arg_var.get().strip()
+        cmdline = subprocess.list2cmdline([sys.executable, os.path.abspath(__file__)] + argv)
+        if entry["args"] == "raw" and extra:
+            cmdline += " " + extra
+        bat = self._console_bat(entry["label"], cmdline)
+        subprocess.Popen(["cmd", "/c", "start", "", bat], shell=False)
+        self.status.configure(text="Opened a console window: %s" % entry["label"])
+
+    def _worker_capture(self, argv):
+        exe = [sys.executable, os.path.abspath(__file__)] + argv
+        env = dict(os.environ, PYTHONUNBUFFERED="1", HERMES_HOME=HERMES_HOME)
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            self.proc = subprocess.Popen(exe, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                        errors="replace", bufsize=1, env=env, creationflags=flags)
+            for line in self.proc.stdout:
+                self.queue.put(("out", line))
+            rc = self.proc.wait()
+            self.queue.put(("done", "exit code %s" % rc))
+        except Exception as exc:
+            self.queue.put(("out", "ERROR: %s\n" % exc))
+            self.queue.put(("done", "failed"))
+
+    def _confirm_thread(self, text):
+        self.confirm_event = threading.Event()
+        self.queue.put(("ask", text))
+        if not self.confirm_event.wait(300):
+            return False
+        return self.confirm_answer
+
+    def _worker_swap(self):
+        import contextlib
+        with contextlib.redirect_stdout(_HubWriter(self.queue)):
+            try:
+                ok = run_model_swap(gui=True, confirm=self._confirm_thread)
+            except Exception as exc:
+                print("ERROR: %s" % exc)
+                ok = False
+        self.queue.put(("done", "swap %s" % ("done" if ok else "not applied")))
+
+    def _stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                           capture_output=True)
+            self._append("\n[stopped]\n")
+        elif self.worker is not None and self.worker.is_alive():
+            self._append("\n[stop: the in-process swap finishes on its own; cancel the dialogs]\n")
+        self.stop_btn.configure(state="disabled")
+
+    def _pump(self):
+        import queue as _queue
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "out":
+                    self._append(payload)
+                elif kind == "done":
+                    self._append("\n[%s]\n" % payload)
+                    self.status.configure(text="Finished: %s" % payload)
+                    self.run_btn.configure(state="normal")
+                    self.stop_btn.configure(state="disabled")
+                elif kind == "ask":
+                    self.confirm_answer = bool(self.messagebox.askyesno("Confirm", payload))
+                    if self.confirm_event is not None:
+                        self.confirm_event.set()
+        except _queue.Empty:
+            pass
+        self.root.after(80, self._pump)
+
+    def _close(self):
+        if self.proc is not None and self.proc.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], capture_output=True)
+        self.root.destroy()
+
+
+def run_hub():
+    """Open the hub window; returns when it is closed."""
+    import tkinter as tk
+    root = tk.Tk()
+    _HubApp(root)
+    root.mainloop()
+    return True
 
 
 def provider_status_menu():
@@ -2439,6 +2815,28 @@ def main():
         if command in ("pi-models", "pi-health", "pimodels"):
             script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance", "pi_model_health.py")
             raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
+        if command in ("update-doctor", "updatedoctor", "update-doc"):
+            script = _local_script("update_doctor.py")
+            raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
+        if command in ("disk", "disk-report"):
+            script = _local_script("disk_report.py")
+            raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
+        if command in ("stalls", "stall", "stall-report"):
+            script = _local_script("stall_report.py")
+            raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
+        if command in ("maintenance", "maint"):
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance", "hermes_maintenance.ps1")
+            ps_args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script]
+            rest = args[1:]
+            for flag, param in (("--dry-run", "-DryRun"), ("--stop-gateway", "-StopGateway"),
+                                ("--skip-optimize", "-SkipOptimize")):
+                if flag in rest:
+                    ps_args.append(param)
+            for flag, param in (("--purge-days", "-PurgeDays"), ("--archive-days", "-ArchiveDays"),
+                                ("--machine-days", "-MachineArchiveDays")):
+                if flag in rest and rest.index(flag) + 1 < len(rest):
+                    ps_args += [param, rest[rest.index(flag) + 1]]
+            raise SystemExit(subprocess.run(["powershell"] + ps_args).returncode)
         if command in ("sessions", "session"):
             sub = args[1].lower() if len(args) > 1 else ""
             if sub == "discard":
@@ -2476,6 +2874,24 @@ def main():
                 print("  discard <session> [--admission <id>] [--yes]  clear unknown_execution fenced admission")
                 print("  prune   <days> [--yes]                  delete ended sessions older than N days")
                 raise SystemExit(2)
+        if command in ("hub", "ui", "gui"):
+            return run_hub()
+        if command in ("dashboard", "dash"):
+            raise SystemExit(0 if run_dashboard_command() else 1)
+        if command in ("gateway-status", "gw-status"):
+            raise SystemExit(0 if gateway_status() else 1)
+        if command in ("desktop-restart", "restart-desktop"):
+            restart_desktop_app()
+            raise SystemExit(0)
+        if command in ("web-server", "web-api", "api-server"):
+            start_web_server()
+            raise SystemExit(0)
+        if command in ("openhands", "openhands-server"):
+            openhands_server_manager()
+            raise SystemExit(0)
+        if command in ("trading", "trading-dashboard"):
+            trading_competition_menu()
+            raise SystemExit(0)
         if command in ("health", "health-check", "healthcheck"):
             raise SystemExit(0 if health_check() else 1)
         if command in ("-h", "--help", "help"):
@@ -2517,6 +2933,11 @@ def main():
         print("Usage: hermesm [fix-whatsapp [--restart]] [gateway restart [--force] [-y]]")
         raise SystemExit(2)
     items = [
+        {
+            "label": "Menu Hub (GUI: run every command here, live output)",
+            "cmd": "hermesm hub",
+            "handler": run_hub,
+        },
         {
             "label": "Run Hermes Dashboard",
             "cmd": "hermes dashboard --host 0.0.0.0",
