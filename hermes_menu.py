@@ -1979,7 +1979,9 @@ def _recent_sessions(limit=25):
             for key, entry_json in conn.execute("SELECT session_key, entry_json FROM gateway_routing"):
                 try:
                     entry = json.loads(entry_json)
-                except ValueError:
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                if not isinstance(entry, dict):
                     continue
                 sid = entry.get("session_id")
                 if not sid:
@@ -2109,6 +2111,11 @@ def _stop_gateway_for_swap(assume_yes=False, confirm=None):
             return False
     rc, out = _run_capture(["hermes", "gateway", "stop"], timeout=180)
     print((out or "").strip()[-500:])
+    if rc != 0:
+        # `hermes gateway stop` refuses (exit 1) while live work would be interrupted;
+        # a swap written then would be overwritten by the still-running gateway.
+        print("[X] Gateway stop returned exit code %s; nothing changed." % rc)
+        return False
     ok = wait_for_port_closed(API_PORT, timeout=90)
     print("[OK] Gateway stopped." if ok else "[X] Gateway still listening on %d." % API_PORT)
     return ok
@@ -2120,15 +2127,20 @@ def _apply_model_swap(session_ids, model, provider, base_url, assume_yes=False, 
     conn = _routing_db()
     try:
         plan = []
-        for key, entry_json, updated in conn.execute(
-                "SELECT session_key, entry_json, updated_at FROM gateway_routing"):
+        # gateway_routing's primary key is (scope, session_key): the same key can exist in
+        # several scopes, so every read/update must carry the scope.
+        for scope, key, entry_json, updated in conn.execute(
+                "SELECT scope, session_key, entry_json, updated_at FROM gateway_routing"):
             try:
                 entry = json.loads(entry_json)
-            except ValueError:
+            except (ValueError, TypeError, RecursionError):
+                continue
+            if not isinstance(entry, dict):
                 continue
             if entry.get("session_id") in session_ids:
-                old = (entry.get("model_override") or {}).get("model") or ""
-                plan.append((key, entry, updated, old))
+                over = entry.get("model_override")
+                old = (over.get("model") if isinstance(over, dict) else "") or ""
+                plan.append((scope, key, entry, updated, old))
         if not plan:
             print("\n[!] No routing entry names the selected session(s).")
             print("    (A session with no gateway route has no persisted /model override to set;")
@@ -2136,8 +2148,8 @@ def _apply_model_swap(session_ids, model, provider, base_url, assume_yes=False, 
             return False
         print("\n-- Planned swaps --")
         print("  override: %s" % ", ".join("%s=%s" % kv for kv in override.items()))
-        for key, _entry, _updated, old in plan:
-            print("  %s  %s -> %s" % (key, old or "(default)", model))
+        for scope, key, _entry, _updated, old in plan:
+            print("  %s%s  %s -> %s" % ((scope + " " if scope else "(default) "), key, old or "(default)", model))
         if dry_run:
             print("\n(dry run: nothing written)")
             return True
@@ -2157,14 +2169,17 @@ def _apply_model_swap(session_ids, model, provider, base_url, assume_yes=False, 
                 return False
         os.makedirs(MODEL_SWAP_BACKUP_DIR, exist_ok=True)
         backup = os.path.join(MODEL_SWAP_BACKUP_DIR, "model-swap-backup-%s.json" % time.strftime("%Y%m%dT%H%M%S"))
+        # One record per (scope, session_key) row: a dict keyed by session_key alone
+        # collapsed duplicate keys across scopes and restored the wrong payload.
         with open(backup, "w", encoding="utf-8") as fh:
-            json.dump({key: entry for key, entry, _u, _o in plan}, fh, indent=2)
+            json.dump([{"scope": scope, "session_key": key, "entry": entry}
+                       for scope, key, entry, _u, _o in plan], fh, indent=2)
         print("  Backup of the old rows: %s" % backup)
         now = time.time()
-        for key, entry, _updated, _old in plan:
+        for scope, key, entry, _updated, _old in plan:
             entry["model_override"] = dict(override)
-            conn.execute("UPDATE gateway_routing SET entry_json=?, updated_at=? WHERE session_key=?",
-                         (json.dumps(entry, separators=(",", ":")), now, key))
+            conn.execute("UPDATE gateway_routing SET entry_json=?, updated_at=? WHERE scope=? AND session_key=?",
+                         (json.dumps(entry, separators=(",", ":")), now, scope, key))
         conn.commit()
         print("[OK] %d routing entr%s updated (state.db is the primary index; sessions.json is a"
               " legacy mirror the gateway rewrites)." % (len(plan), "y" if len(plan) == 1 else "ies"))
@@ -2174,29 +2189,55 @@ def _apply_model_swap(session_ids, model, provider, base_url, assume_yes=False, 
         conn.close()
 
 
-def _restore_model_swap(backup_path, confirm=None):
+def _model_swap_backup_records(saved):
+    """[{scope, session_key, entry}] from a backup, accepting the old dict format too."""
+    records = []
+    if isinstance(saved, list):
+        for item in saved:
+            if (isinstance(item, dict) and isinstance(item.get("entry"), dict)
+                    and isinstance(item.get("session_key"), str)):
+                records.append({"scope": str(item.get("scope") or ""),
+                                "session_key": item["session_key"], "entry": item["entry"]})
+    elif isinstance(saved, dict):
+        # Legacy format: {session_key: entry} written before the scope fix.
+        for key, entry in saved.items():
+            if isinstance(entry, dict):
+                records.append({"scope": "", "session_key": key, "entry": entry})
+    return records
+
+
+def _restore_model_swap(backup_path, confirm=None, assume_yes=False):
     if not os.path.exists(backup_path):
         print("[X] Backup not found: %s" % backup_path)
         return False
-    with open(backup_path, encoding="utf-8") as fh:
-        saved = json.load(fh)
-    if not isinstance(saved, dict) or not saved:
-        print("[X] Backup is empty or malformed.")
+    try:
+        with open(backup_path, encoding="utf-8") as fh:
+            saved = json.load(fh)
+    except (ValueError, OSError) as exc:
+        print("[X] Backup is unreadable: %s" % exc)
         return False
-    if not _stop_gateway_for_swap(assume_yes=False, confirm=confirm):
+    records = _model_swap_backup_records(saved)
+    if not records:
+        print("[X] Backup is empty or malformed (no {session_key, entry} records).")
+        return False
+    was_running = port_is_listening(API_PORT)
+    if not _stop_gateway_for_swap(assume_yes=assume_yes, confirm=confirm):
         return False
     conn = _routing_db()
     try:
         n = 0
-        for key, entry in saved.items():
-            conn.execute("UPDATE gateway_routing SET entry_json=?, updated_at=? WHERE session_key=?",
-                         (json.dumps(entry, separators=(",", ":")), time.time(), key))
+        for rec in records:
+            conn.execute("UPDATE gateway_routing SET entry_json=?, updated_at=? WHERE scope=? AND session_key=?",
+                         (json.dumps(rec["entry"], separators=(",", ":")), time.time(),
+                          rec["scope"], rec["session_key"]))
             n += 1
         conn.commit()
         print("[OK] Restored %d routing entr%s from %s" % (n, "y" if n == 1 else "ies", backup_path))
-        return True
     finally:
         conn.close()
+    if was_running:
+        _offer_gateway_restart(confirm=confirm)
+    return True
 
 
 def _offer_gateway_restart(confirm=None):
@@ -2226,7 +2267,7 @@ def run_model_swap(list_only=False, dry_run=False, model=None, session_ids=None,
     in gateway_routing), so a resume picks it up after a restart.
     """
     if restore:
-        return _restore_model_swap(restore, confirm=confirm)
+        return _restore_model_swap(restore, confirm=confirm, assume_yes=assume_yes)
     interactive = confirm is None
     rows = _recent_sessions()
     _print_recent_sessions(rows)
@@ -2345,7 +2386,8 @@ def _hub_sections():
                        "Lists recent conversations, picks in Windows grid windows, then asks before writing."),
             _hub_entry("List recent conversations + overrides", "capture", ["swap-model", "--list", "--no-gui"],
                        "Read-only listing of recent sessions and their persisted model override."),
-            _hub_entry("Undo a swap (restore backup)", "capture", ["swap-model"],
+            # Console, not capture: restoring may have to stop the gateway, which asks y/N.
+            _hub_entry("Undo a swap (restore backup)", "console", ["swap-model"],
                        "Restores the routing rows saved in a logs/model-swap-backup-*.json file.",
                        args="file", arg_hint="backup json"),
             _hub_entry("Swap model (console picker)", "console", ["swap-model", "--no-gui"],
@@ -2368,8 +2410,27 @@ def _hub_sections():
             _hub_entry("Stall report (why is a chat stuck)", "capture", ["stalls"]),
             _hub_entry("Health snapshot (state.db, locks, logs)", "capture", ["health"]),
             _hub_entry("Provider / model / auth status", "capture", ["status"]),
-            _hub_entry("Local AI status (ports, models, busy)", "capture", ["ai"]),
             _hub_entry("Disk report (HERMES_HOME size, ~90s)", "capture", ["disk"]),
+        ]),
+        ("Local AI", [
+            _hub_entry("Local AI status (Windows + Linux: ports, models, busy, last seen)", "capture", ["ai"],
+                       "Local model servers on this machine and on gx10, what each serves and whether it is busy."),
+            _hub_entry("Local AI status (this machine only)", "capture", ["ai", "--no-remote"],
+                       "Skips the remote hosts, faster when gx10 is unreachable."),
+            _hub_entry("Local AI status as JSON", "capture", ["ai", "--json"],
+                       "Structured output for scripts."),
+        ]),
+        ("FreezeWatch", [
+            _hub_entry("FreezeWatch status", "capture", ["freeze", "status"],
+                       "Perf collector (PDH) + snapshot task state."),
+            _hub_entry("FreezeWatch start", "capture", ["freeze", "start"]),
+            _hub_entry("FreezeWatch stop", "capture", ["freeze", "stop"]),
+        ]),
+        ("COMS (agent bus)", [
+            _hub_entry("COMS dashboard (web UI on 127.0.0.1:8787)", "console", ["coms", "web"],
+                       "Opens the bus dashboard in its own console window (Ctrl+C stops it)."),
+            _hub_entry("COMS summary (retained topics)", "capture", ["coms-check"]),
+            _hub_entry("COMS status (roster, notes, inbox)", "capture", ["coms"]),
         ]),
         ("Sessions & maintenance", [
             _hub_entry("Purge generated sessions (cron/subagent/kanban)", "console", ["purge"]),
@@ -2386,16 +2447,13 @@ def _hub_sections():
             _hub_entry("Fix WhatsApp bridge (npm install errors)", "console", ["fix-whatsapp"]),
             _hub_entry("Diagnose WhatsApp bridge", "capture", ["whatsapp", "diagnose"]),
             _hub_entry("Check venv vs uv.lock sync", "capture", ["venv-sync"]),
-            _hub_entry("FreezeWatch start / stop / status", "console", ["freeze"]),
-            _hub_entry("WSL - check and shut down (frees memory)", "console", ["wsl"]),
-            _hub_entry("OpenHands server management", "console", ["openhands"]),
-            _hub_entry("Patch mini-swe-agent (lone-surrogate crash)", "console", ["patch-mini"]),
             _hub_entry("pi model health", "capture", ["pi-models"]),
         ]),
-        ("COMS & trading", [
-            _hub_entry("COMS dashboard (agent bus web UI)", "console", ["coms", "web"]),
-            _hub_entry("COMS summary", "capture", ["coms-check"]),
-            _hub_entry("Trading competition dashboard", "console", ["trading"]),
+        ("Miscellaneous tools", [
+            _hub_entry("WSL - check if running and shut down (frees memory)", "console", ["wsl"]),
+            _hub_entry("OpenHands server management (launch/stop/restart/status)", "console", ["openhands"]),
+            _hub_entry("Patch local mini-swe-agent (lone-surrogate crash, issue #1116)", "console", ["patch-mini"]),
+            _hub_entry("Trading competition dashboard (OMS-1 feed / server / status)", "console", ["trading"]),
         ]),
     ]
 
@@ -2583,31 +2641,52 @@ class _HubApp:
             self.worker = threading.Thread(target=self._worker_capture, args=(argv + pre,), daemon=True)
         self.worker.start()
 
-    def _console_bat(self, label, cmdline):
+    @staticmethod
+    def _cmd_safe(text):
+        """Text that cmd.exe treats as literal inside a bat line: metacharacters removed,
+        percent signs doubled (a bat expands %VAR%)."""
+        text = text.encode("ascii", "replace").decode()
+        for ch in "&|<>^()":
+            text = text.replace(ch, " ")
+        return text.replace("%", "%%")
+
+    def _console_bat(self, label, argv):
         import tempfile
-        bat = os.path.join(tempfile.gettempdir(), "hermesm-hub-%d-%d.bat" % (os.getpid(), time.time() * 1000 % 100000))
-        safe_label = label.encode("ascii", "replace").decode()
-        with open(bat, "w", encoding="ascii", errors="replace", newline="\r\n") as fh:
-            fh.write("@echo off\r\n")
-            fh.write("title Hermes: %s\r\n" % safe_label)
-            fh.write('set "HERMES_HOME=%s"\r\n' % HERMES_HOME)
-            fh.write(cmdline + "\r\n")
-            fh.write("echo.\r\necho [hermesm hub] exit code %ERRORLEVEL%\r\npause\r\n")
+        bat = os.path.join(tempfile.gettempdir(), "hermesm-hub-%d-%d.bat" % (os.getpid(), int(time.time() * 1000) % 100000))
+        # One argv list, quoted once: raw text must never be concatenated into the bat
+        # (cmd would execute `& ...` in it), and CRLF is written once (newline="\n").
+        cmdline = subprocess.list2cmdline([sys.executable, os.path.abspath(__file__)] + argv)
+        lines = [
+            "@echo off",
+            "title Hermes: %s" % self._cmd_safe(label),
+            'set "HERMES_HOME=%s"' % self._cmd_safe(HERMES_HOME),
+            cmdline,
+            "echo.",
+            "echo [hermesm hub] exit code %ERRORLEVEL%",
+            "pause",
+        ]
+        with open(bat, "w", encoding="ascii", errors="replace", newline="\n") as fh:
+            fh.write("\r\n".join(lines) + "\r\n")
         return bat
 
     def _run_console(self):
         entry, argv = self._entry_argv()
         if not entry:
             return
-        extra = self.arg_var.get().strip()
-        cmdline = subprocess.list2cmdline([sys.executable, os.path.abspath(__file__)] + argv)
-        if entry["args"] == "raw" and extra:
-            cmdline += " " + extra
-        bat = self._console_bat(entry["label"], cmdline)
+        if entry["args"] == "file":
+            path = self.arg_var.get().strip()
+            if not path:
+                self.status.configure(text="Pick a backup file (Browse...) first.")
+                return
+            argv = argv + ["--restore", path]
+        bat = self._console_bat(entry["label"], argv)
         subprocess.Popen(["cmd", "/c", "start", "", bat], shell=False)
         self.status.configure(text="Opened a console window: %s" % entry["label"])
 
+    HUB_CAPTURE_TIMEOUT = 3600  # hard ceiling; every listed command finishes far sooner
+
     def _worker_capture(self, argv):
+        import threading as _threading
         exe = [sys.executable, os.path.abspath(__file__)] + argv
         env = dict(os.environ, PYTHONUNBUFFERED="1", HERMES_HOME=HERMES_HOME)
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -2615,8 +2694,15 @@ class _HubApp:
             self.proc = subprocess.Popen(exe, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
                                         errors="replace", bufsize=1, env=env, creationflags=flags)
-            for line in self.proc.stdout:
-                self.queue.put(("out", line))
+            # Drain on a helper: a grandchild can inherit the pipe and hold it open after
+            # the child exits, so reading to EOF alone has no deadline.
+            reader = _threading.Thread(target=lambda: [self.queue.put(("out", ln)) for ln in self.proc.stdout],
+                                       daemon=True)
+            reader.start()
+            reader.join(self.HUB_CAPTURE_TIMEOUT)
+            if reader.is_alive():
+                subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], capture_output=True)
+                self.queue.put(("out", "\n[timeout after %ds -- process tree killed]\n" % self.HUB_CAPTURE_TIMEOUT))
             rc = self.proc.wait()
             self.queue.put(("done", "exit code %s" % rc))
         except Exception as exc:
@@ -2659,19 +2745,28 @@ class _HubApp:
                 elif kind == "done":
                     self._append("\n[%s]\n" % payload)
                     self.status.configure(text="Finished: %s" % payload)
-                    self.run_btn.configure(state="normal")
                     self.stop_btn.configure(state="disabled")
+                    # The worker queues `done` before it returns: re-enable Run only once
+                    # it has actually exited, or the next click hits "still running".
+                    self.pending_done = True
                 elif kind == "ask":
                     self.confirm_answer = bool(self.messagebox.askyesno("Confirm", payload))
                     if self.confirm_event is not None:
                         self.confirm_event.set()
         except _queue.Empty:
             pass
+        if getattr(self, "pending_done", False) and (self.worker is None or not self.worker.is_alive()):
+            self.pending_done = False
+            self.run_btn.configure(state="normal")
         self.root.after(80, self._pump)
 
     def _close(self):
         if self.proc is not None and self.proc.poll() is None:
             subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], capture_output=True)
+        # Release a swap worker waiting up to 300s on a confirm dialog.
+        if self.confirm_event is not None and not self.confirm_event.is_set():
+            self.confirm_answer = False
+            self.confirm_event.set()
         self.root.destroy()
 
 
