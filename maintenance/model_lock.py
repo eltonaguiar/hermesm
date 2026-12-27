@@ -110,6 +110,21 @@ REFERENCE = {
     "exit_codes": {"0": "success", "75": "model already held - nothing was sent (retry another model or --wait)",
                    "1": "the remote call itself failed", "2": "bad usage / unknown model"},
     "docs": "docs/local-ai/ in eltonaguiar/hermesm",
+    "provenance": {
+        "source_copy": "~/wt-vintage-generalise/tools/model_lock.sh (worktree copy; not in the main tree)",
+        "tests": "~/wt-vintage-generalise/tests/test_model_lock.py (5 passing on gx10)",
+        "write_up": "~/wt-vintage-generalise/updates/2026-12-22-ai-menu-local-bridge-and-sharing.md",
+        "deployed_from": "eltonaguiar/AI_MENU commit 8b9e90c -> ~/bin/model-lock",
+        "note": "source copy vs deployed differs only in the tool-name comments (verified 2026-12-27)",
+    },
+    "bypass_risks": [
+        "The lease is cooperative: the LAN bridge :8000 -> :8081 does not check it, and neither does",
+        "a caller pointed straight at :11434. Skipping model-lock 'because it works anyway' is the bypass.",
+        "Older, narrower guards still exist: swarm_runs/.model_grill.lock (tools/model_grill_sequential.py,",
+        "one model at a time, ollama stop, hard timeouts) and keep_alive=0 sequential loading in",
+        "tools/local_model_fanout.py / tools/local_swarm_review.py. The job-level convention is",
+        "flock -n /tmp/<resource>.lock <command>.",
+    ],
     "agent_prompt": [
         "A gx10 local model is reached ONLY through the model-lock lease when it is available",
         "(check: ssh <gx10> 'test -x ~/bin/model-lock && echo yes').",
@@ -169,6 +184,16 @@ def cmd_reference(a) -> int:
     for k, v in REFERENCE["exit_codes"].items():
         print("  %-3s %s" % (k, v))
     print("\nDOCS  " + REFERENCE["docs"])
+    pv = REFERENCE["provenance"]
+    print("\nPROVENANCE (verified 2026-12-27)")
+    print("  deployed  %s" % pv["deployed_from"])
+    print("  source    %s" % pv["source_copy"])
+    print("  tests     %s" % pv["tests"])
+    print("  write-up  %s" % pv["write_up"])
+    print("  note      %s" % pv["note"])
+    print("\nBYPASS RISKS")
+    for ln in REFERENCE["bypass_risks"]:
+        print("  " + ln)
     print("\nFOR AI AGENTS (paste into a task when an agent may call a local model)")
     for ln in REFERENCE["agent_prompt"]:
         print("  " + ln)

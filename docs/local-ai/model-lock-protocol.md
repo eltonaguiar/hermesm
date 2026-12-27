@@ -62,6 +62,23 @@ The JSON payload is base64-encoded and decoded remotely, so no quoting layer
   holder and sent nothing; after release it returned `FREE AGAIN`.
 - `tests/test_model_lock.py` → 5 passed on gx10 (skipped where `flock` is absent, e.g. Git-bash).
 
+## Where the tool comes from (verified 2026-12-27)
+
+- Deployed: `~/bin/model-lock` on gx10, from `eltonaguiar/AI_MENU` commit `8b9e90c`.
+- Source copy: `~/wt-vintage-generalise/tools/model_lock.sh` (worktree only, not in the main tree;
+  differs from the deployed copy only in the tool-name comments).
+- Tests: `~/wt-vintage-generalise/tests/test_model_lock.py` (5 passing on gx10).
+- Write-up: `~/wt-vintage-generalise/updates/2026-12-22-ai-menu-local-bridge-and-sharing.md`.
+
+## It is a cooperative lease - what bypasses it
+
+- The LAN bridge `:8000 -> :8081` does not check the lease, and neither does a caller pointed
+  straight at `:11434`. Skipping model-lock "because it works anyway" is the bypass.
+- Older, narrower guards still exist: `swarm_runs/.model_grill.lock`
+  (`tools/model_grill_sequential.py`: one model at a time, `ollama stop`, hard timeouts) and
+  `keep_alive=0` sequential loading in `tools/local_model_fanout.py` / `tools/local_swarm_review.py`.
+  The job-level convention is `flock -n /tmp/<resource>.lock <command>`.
+
 ## Prompt for an AI agent (copy-paste)
 
 Hand this to an agent before it is allowed to call a local model. `hermesm model-lock reference`
