@@ -110,6 +110,17 @@ REFERENCE = {
     "exit_codes": {"0": "success", "75": "model already held - nothing was sent (retry another model or --wait)",
                    "1": "the remote call itself failed", "2": "bad usage / unknown model"},
     "docs": "docs/local-ai/ in eltonaguiar/hermesm",
+    "windows_ollama": {
+        "endpoint": "127.0.0.1:11434 (this machine)",
+        "lease": "NONE - model-lock only covers gx10. On Windows the signal is /api/ps (loaded models, size_vram, expires_at) plus netstat: which PIDs hold connections to :11434 right now.",
+        "rules": [
+            "Check `model_lock.py loaded` before pulling a model into memory - do not load a second big model while one is resident (VRAM is the limit).",
+            "expires_at is when Ollama unloads it (keep_alive, default 5 min). A model listed there IS warm; an empty list means nothing is resident.",
+            "Do NOT run `ollama stop` on a model you did not load: it evicts someone's warm model mid-task.",
+            "If a model you need is loaded and in use by another process, wait for expires_at or use a smaller tag - there is no lease to queue on.",
+            "OLLAMA_MAX_LOADED_MODELS / OLLAMA_NUM_PARALLEL are server settings: changing them restarts behaviour for everyone, so they are a person decision.",
+        ],
+    },
     "provenance": {
         "source_copy": "~/wt-vintage-generalise/tools/model_lock.sh (worktree copy; not in the main tree)",
         "tests": "~/wt-vintage-generalise/tests/test_model_lock.py (5 passing on gx10)",
@@ -139,6 +150,9 @@ REFERENCE = {
         "another model's name, and do not bypass the lease by calling :11434 directly while it exists.",
         "If model-lock is NOT installed on the host, proceed without it and say so - do not invent",
         "a second locking scheme.",
+        "Windows Ollama (127.0.0.1:11434) has NO lease: run `model_lock.py loaded` first. Never load a",
+        "second large model while one is resident, never `ollama stop` a model you did not load, and",
+        "treat expires_at as the free-again time when a loaded model is in use by another process.",
     ],
 }
 
@@ -151,6 +165,103 @@ def _live_status():
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "gx10 did not answer within 25s"}
     return {"ok": rc == 0, "rc": rc, "output": (out or err or "").strip().splitlines()}
+
+
+def _http_json(url: str, timeout: int = 5):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace")), None
+    except Exception as exc:
+        return None, "%s: %s" % (type(exc).__name__, exc)
+
+
+def _windows_ollama():
+    """Loaded models on this machine's Ollama + who holds connections to it."""
+    body, err = _http_json("http://127.0.0.1:11434/api/ps")
+    out = {"endpoint": "127.0.0.1:11434", "reachable": body is not None, "error": err,
+           "models": [], "clients": []}
+    if body is None:
+        return out
+    for m in body.get("models") or []:
+        out["models"].append({
+            "name": m.get("name"), "size_vram_gb": round((m.get("size_vram") or 0) / 1e9, 2),
+            "context_length": m.get("context_length"), "expires_at": m.get("expires_at"),
+            "runner": m.get("runner")})
+    # who is connected right now: netstat rows whose REMOTE end is :11434 are callers
+    try:
+        ns = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=20).stdout
+    except Exception:
+        ns = ""
+    server_pids, peer = set(), {}
+    for line in ns.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or ":11434" not in line or parts[3] != "ESTABLISHED":
+            continue
+        local, remote, pid = parts[1], parts[2], parts[4]
+        if remote.endswith(":11434"):
+            peer[pid] = peer.get(pid, 0) + 1
+        elif local.endswith(":11434"):
+            server_pids.add(pid)
+    for pid, n in sorted(peer.items(), key=lambda kv: -kv[1]):
+        name = "?"
+        try:
+            tl = subprocess.run(["tasklist", "/FI", "PID eq %s" % pid, "/FO", "CSV", "/NH"],
+                                capture_output=True, text=True, timeout=15).stdout.strip()
+            if tl.startswith('"'):
+                name = tl.split('","')[0].strip('"')
+        except Exception:
+            pass
+        out["clients"].append({"pid": int(pid), "process": name, "connections": n})
+    out["server_pids"] = sorted(server_pids)
+    return out
+
+
+def _gx10_ollama():
+    if not shutil.which("ssh"):
+        return {"ok": False, "error": "ssh not on PATH"}
+    try:
+        rc, out, err = run_remote('curl -s -m 5 http://127.0.0.1:11434/api/ps 2>/dev/null || echo "{}"', timeout=20)
+    except Exception as exc:
+        return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+    try:
+        body = json.loads((out or "{}").strip() or "{}")
+    except Exception:
+        return {"ok": False, "error": "unparsable ps output"}
+    return {"ok": True, "models": [{"name": m.get("name"), "size_vram_gb": round((m.get("size_vram") or 0) / 1e9, 2),
+                                     "expires_at": m.get("expires_at")} for m in body.get("models") or []]}
+
+
+def cmd_loaded(a) -> int:
+    win = _windows_ollama()
+    gx = None if a.no_remote else _gx10_ollama()
+    if a.json:
+        print(json.dumps({"windows_ollama": win, "gx10_ollama": gx}, indent=1))
+        return 0
+    print("WINDOWS OLLAMA  %s  %s" % (win["endpoint"], "reachable" if win["reachable"] else "NOT reachable (%s)" % win["error"]))
+    if not win["models"]:
+        print("  loaded: (none resident)")
+    for m in win["models"]:
+        print("  loaded: %-18s %.2f GB in VRAM  ctx=%s  runner=%s  expires=%s"
+              % (m["name"], m["size_vram_gb"], m["context_length"], m["runner"], m["expires_at"]))
+    if win.get("server_pids"):
+        print("  server pid(s): %s" % ", ".join(win["server_pids"]))
+    if win["clients"]:
+        for c in win["clients"]:
+            print("  in use by : %-14s pid=%-6s %d connection(s)" % (c["process"], c["pid"], c["connections"]))
+    elif win["reachable"]:
+        print("  in use by : (nobody connected right now)")
+    if gx is not None:
+        print("\nGX10 OLLAMA  192.168.2.52:11434")
+        if not gx.get("ok"):
+            print("  unreachable: %s" % gx.get("error"))
+        elif not gx.get("models"):
+            print("  loaded: (none resident)")
+        for m in gx.get("models") or []:
+            print("  loaded: %-18s %.2f GB in VRAM  expires=%s" % (m["name"], m["size_vram_gb"], m["expires_at"]))
+    print("\nNOTE  the model-lock lease covers the gx10 llama.cpp/Ollama endpoints. The Windows Ollama")
+    print("      has no lease: coordinate by checking this output first (see `reference`).")
+    return 0
 
 
 def cmd_reference(a) -> int:
@@ -184,6 +295,12 @@ def cmd_reference(a) -> int:
     for k, v in REFERENCE["exit_codes"].items():
         print("  %-3s %s" % (k, v))
     print("\nDOCS  " + REFERENCE["docs"])
+    print("\nWINDOWS OLLAMA (no lease - check before loading)")
+    wo = REFERENCE["windows_ollama"]
+    print("  endpoint  %s" % wo["endpoint"])
+    print("  lease     %s" % wo["lease"])
+    for ln in wo["rules"]:
+        print("  - " + ln)
     pv = REFERENCE["provenance"]
     print("\nPROVENANCE (verified 2026-12-27)")
     print("  deployed  %s" % pv["deployed_from"])
@@ -281,6 +398,11 @@ def main(argv=None) -> int:
     f.add_argument("--no-live", action="store_true", help="skip the live status query")
     f.set_defaults(func=cmd_reference)
 
+    l = sub.add_parser("loaded", help="which models are loaded and who is using them (Windows Ollama + gx10)")
+    l.add_argument("--json", action="store_true")
+    l.add_argument("--no-remote", action="store_true", help="this machine only")
+    l.set_defaults(func=cmd_loaded)
+
     c = sub.add_parser("call", help="one chat completion, under the lease")
     c.add_argument("model")
     c.add_argument("prompt")
@@ -299,7 +421,7 @@ def main(argv=None) -> int:
     r.set_defaults(func=cmd_run)
 
     a = p.parse_args(argv)
-    if a.verb != "reference" and not shutil.which("ssh"):
+    if a.verb not in ("reference", "loaded") and not shutil.which("ssh"):
         raise SystemExit("ssh is not on PATH")
     return a.func(a)
 

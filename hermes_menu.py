@@ -2915,7 +2915,7 @@ def main():
             raise SystemExit(subprocess.run([sys.executable, script] + forwarded).returncode)
         if command in ("model-lock", "modellock", "lease"):
             script = _local_script("model_lock.py")
-            forwarded = [x for x in args[1:] if x in ("status", "call", "run", "reference")
+            forwarded = [x for x in args[1:] if x in ("status", "call", "run", "reference", "loaded")
                          or x.startswith("--")]
             raise SystemExit(subprocess.run([sys.executable, script] + forwarded).returncode)
         if command in ("doctor", "doc"):
@@ -3420,6 +3420,7 @@ def model_lock_menu():
         print("1) Reference + live status (where it is stored, commands, endpoints)")
         print("2) Live status only (who holds which model right now)")
         print("3) Reference as JSON")
+        print("4) Loaded models + who is using them (Windows Ollama + gx10)")
         print("0) Back")
         try:
             choice = input("Choice: ").strip()
@@ -3427,7 +3428,8 @@ def model_lock_menu():
             return
         if choice in ("0", ""):
             return
-        extra = {"1": ["reference"], "2": ["status"], "3": ["reference", "--json"]}.get(choice)
+        extra = {"1": ["reference"], "2": ["status"], "3": ["reference", "--json"],
+                 "4": ["loaded"]}.get(choice)
         if not extra:
             print("Invalid.")
             continue

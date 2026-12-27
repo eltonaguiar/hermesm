@@ -42,8 +42,27 @@ lease covers the whole call rather than just its setup. `--wait` defaults to 0: 
 instead of queueing, deliberately, because the Windows box already carries a lot of local AI
 work. Windows is a later phase.
 
+The **Windows Ollama (127.0.0.1:11434) has no lease**. What it has is observation:
+`python maintenance/model_lock.py loaded` reports, per reachable server, which models are
+resident (size in VRAM, context, runner, `expires_at` from keep_alive) and, on Windows, which
+PIDs currently hold connections to :11434 (server + callers, by process name). That is the
+whole reservation record there is: a warm model plus a connected process plus its expiry.
+
+Rules for cooperating without a lease on Windows:
+
+- Check `loaded` before pulling a model into memory; do not load a second big model while one
+  is resident - VRAM is the limit.
+- `expires_at` is when Ollama unloads it. A listed model IS warm; an empty list means nothing
+  is resident.
+- Never `ollama stop` a model you did not load - it evicts someone's warm model mid-task.
+- If the model you need is in use, wait for `expires_at` or use a smaller tag; there is no
+  queue to join.
+- `OLLAMA_MAX_LOADED_MODELS` / `OLLAMA_NUM_PARALLEL` change behaviour for everyone: person
+  decision, not an agent edit.
+
 ```powershell
 python maintenance/model_lock.py status
+python maintenance/model_lock.py loaded
 python maintenance/model_lock.py call arith "..."
 python maintenance/model_lock.py call granite4:micro "..."
 python maintenance/model_lock.py run  arith -- nvidia-smi -L
