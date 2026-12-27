@@ -62,6 +62,28 @@ The JSON payload is base64-encoded and decoded remotely, so no quoting layer
   holder and sent nothing; after release it returned `FREE AGAIN`.
 - `tests/test_model_lock.py` → 5 passed on gx10 (skipped where `flock` is absent, e.g. Git-bash).
 
+## Prompt for an AI agent (copy-paste)
+
+Hand this to an agent before it is allowed to call a local model. `hermesm model-lock reference`
+prints the same text, and `--json` carries it under `agent_prompt`.
+
+```
+You may call a local model on gx10. If the model-lock lease is available on that host
+(check: ssh <gx10> 'test -x ~/bin/model-lock && echo yes'), you MUST use it:
+- Take the lease before calling: model-lock try <model> -- <command>  (non-blocking).
+- Exit 75 means someone else is generating on that model. Pick another model or report the
+  conflict. Do NOT retry in a loop and do NOT start the same request twice.
+- If waiting is genuinely right: model-lock run <model> [-w N] -- <command>.
+- From Windows: python maintenance/model_lock.py call <model> "prompt"  (fails fast on 75)
+  or run <model> -- <remote command>.
+- Keep the whole request inside the lease (it runs on gx10), so the lock covers generation,
+  not just setup.
+- Read model-lock status before retrying. Never delete /tmp/model-locks/*, never lock under
+  another model's name, and do not bypass the lease by calling :11434 directly while it exists.
+- If model-lock is NOT installed on the host, proceed without it and say so - do not invent a
+  second locking scheme.
+```
+
 ## Known limits
 
 1. Killing only the wrapper leaves the payload holding the inherited fd, so the lease stays held

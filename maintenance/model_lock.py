@@ -110,6 +110,21 @@ REFERENCE = {
     "exit_codes": {"0": "success", "75": "model already held - nothing was sent (retry another model or --wait)",
                    "1": "the remote call itself failed", "2": "bad usage / unknown model"},
     "docs": "docs/local-ai/ in eltonaguiar/hermesm",
+    "agent_prompt": [
+        "A gx10 local model is reached ONLY through the model-lock lease when it is available",
+        "(check: ssh <gx10> 'test -x ~/bin/model-lock && echo yes').",
+        "Before calling a model, take the lease: model-lock try <model> -- <cmd>  (non-blocking).",
+        "Exit 75 means someone else is generating on that model: pick another model or report the",
+        "conflict. Do NOT retry in a loop and do NOT start the same request twice.",
+        "If waiting is genuinely right: model-lock run <model> [-w N] -- <cmd>.",
+        "From Windows: python maintenance/model_lock.py call <model> \"prompt\"  (fails fast on 75)",
+        "or run <model> -- <remote command>. The request runs on gx10 inside the lease, so the lock",
+        "covers generation, not just setup.",
+        "Read model-lock status before retrying. Never delete /tmp/model-locks/*, never lock under",
+        "another model's name, and do not bypass the lease by calling :11434 directly while it exists.",
+        "If model-lock is NOT installed on the host, proceed without it and say so - do not invent",
+        "a second locking scheme.",
+    ],
 }
 
 
@@ -154,6 +169,9 @@ def cmd_reference(a) -> int:
     for k, v in REFERENCE["exit_codes"].items():
         print("  %-3s %s" % (k, v))
     print("\nDOCS  " + REFERENCE["docs"])
+    print("\nFOR AI AGENTS (paste into a task when an agent may call a local model)")
+    for ln in REFERENCE["agent_prompt"]:
+        print("  " + ln)
     if live is not None:
         print("\nLIVE STATUS (right now, from gx10)")
         if live.get("ok"):
