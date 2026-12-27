@@ -1111,6 +1111,37 @@ def whatsapp_diagnose(repair=False):
     else:
         print("bridge port %d: nothing listening" % _port)
 
+    # bridge token: the adapter keeps its token in MEMORY and only rotates it
+    # when IT spawns the bridge. A missing token file means any externally
+    # spawned bridge (keepalive, hand start) can never authenticate: sends fail
+    # with {"error":"Unauthorized"} while the gateway still claims connected.
+    # Detecting it here replaces the false "re-pair" advice with the real fix.
+    _tok = os.path.join(HERMES_HOME, "whatsapp", "session", ".bridge-token")
+    if os.path.isfile(_tok) and os.path.getsize(_tok) > 0:
+        print("bridge token file : present")
+    else:
+        print("bridge token file : MISSING - the adapter holds its token in memory;")
+        print("  an externally spawned bridge cannot authenticate (sends fail Unauthorized)")
+        print("  fix: hermesm gateway restart --force -y   (only a service restart re-syncs both)")
+        problems.append("bridge_token_missing")
+
+    # keepalive spawn log: empty-token spawns die instantly, so the watchdog can
+    # loop "gave up: bridge not healthy after 2 spawns" forever without healing.
+    _spawn_log = os.path.join(HERMES_HOME, "whatsapp", "bridge-keepalive-spawn.log")
+    try:
+        _tail = open(_spawn_log, "rb").read()[-4000:].decode("utf-8", "replace")
+    except OSError:
+        _tail = ""
+    _empty_spawns = _tail.count("HERMES_WHATSAPP_BRIDGE_TOKEN is required")
+    try:
+        _recent = (time.time() - os.path.getmtime(_spawn_log)) < 600
+    except OSError:
+        _recent = False
+    if _empty_spawns and _recent:
+        print("keepalive spawned %d bridge(s) WITHOUT a token in the last 10 min - it can never heal this"
+              % _empty_spawns)
+        problems.append("keepalive_empty_token_spawns")
+
     # gateway state: a parked platform is the actual user-visible outage, and it
     # stays parked until the gateway restarts even after the stamp is repaired.
     state, error = whatsapp_gateway_state()
@@ -2419,6 +2450,8 @@ def _hub_sections():
                        "Skips the remote hosts, faster when gx10 is unreachable."),
             _hub_entry("Local AI status as JSON", "capture", ["ai", "--json"],
                        "Structured output for scripts."),
+            _hub_entry("Model-lock reference (gx10 lease: storage, commands, endpoints, live status)", "capture", ["model-lock", "reference"],
+                       "Where the local-model reservation lives and who holds which model right now."),
         ]),
         ("FreezeWatch", [
             _hub_entry("FreezeWatch status", "capture", ["freeze", "status"],
@@ -2880,6 +2913,11 @@ def main():
             script = _local_script("ai_status.py")
             forwarded = [x for x in args[1:] if x.startswith("--") or x.isdigit()]
             raise SystemExit(subprocess.run([sys.executable, script] + forwarded).returncode)
+        if command in ("model-lock", "modellock", "lease"):
+            script = _local_script("model_lock.py")
+            forwarded = [x for x in args[1:] if x in ("status", "call", "run", "reference")
+                         or x.startswith("--")]
+            raise SystemExit(subprocess.run([sys.executable, script] + forwarded).returncode)
         if command in ("doctor", "doc"):
             raise SystemExit(0 if run_doctor() else 1)
         if command in ("pm-doctor", "pmdoctor", "pmdoc"):
@@ -3118,6 +3156,11 @@ def main():
             "label": "Local AI status (Windows + Linux: ports, models, busy, last seen)",
             "cmd": "hermesm ai [--json] [--no-remote] [--watch N]",
             "handler": local_ai_status_menu,
+        },
+        {
+            "label": "Model-lock - local model lease (reference, live status)",
+            "cmd": "hermesm model-lock [reference|status] [--json] [--no-live]",
+            "handler": model_lock_menu,
         },
         {
             "label": "FreezeWatch - start / stop / status the freeze monitor",
@@ -3363,6 +3406,36 @@ def local_ai_status_menu():
         except Exception as exc:
             print("failed to run ai_status.py: %s" % exc)
     input("\nPress Enter to return to menu...")
+
+
+def model_lock_menu():
+    """Model-lock lease: reference, live status, JSON. One writer per gx10 model."""
+    script = _local_script("model_lock.py")
+    if not os.path.isfile(script):
+        print("Missing: %s" % script)
+        input("\nPress Enter to return to menu...")
+        return
+    while True:
+        print("\n-- Model-lock (one lease per gx10 local model) --")
+        print("1) Reference + live status (where it is stored, commands, endpoints)")
+        print("2) Live status only (who holds which model right now)")
+        print("3) Reference as JSON")
+        print("0) Back")
+        try:
+            choice = input("Choice: ").strip()
+        except EOFError:
+            return
+        if choice in ("0", ""):
+            return
+        extra = {"1": ["reference"], "2": ["status"], "3": ["reference", "--json"]}.get(choice)
+        if not extra:
+            print("Invalid.")
+            continue
+        try:
+            subprocess.run([sys.executable, script] + extra, timeout=120)
+        except Exception as exc:
+            print("failed to run model_lock.py: %s" % exc)
+        input("\nPress Enter to return...")
 
 
 def _coms(args, timeout=120):

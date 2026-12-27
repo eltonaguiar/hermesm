@@ -75,6 +75,98 @@ def cmd_status(_a) -> int:
     return rc
 
 
+REFERENCE = {
+    "what": ("One lease per local model on gx10, so two agents never queue behind each other on the "
+             "same model (Ollama serialises per model and it looks like a hang)."),
+    "mechanism": ("flock(2) on <model>.lock, held for the life of the command and released when the "
+                  "process exits (even if killed). <model>.holder is a label for humans and is NEVER "
+                  "the lock: `status` asks the kernel, so a stale label still reads FREE. "
+                  "Never delete lock files by hand; do not invent a second locking scheme."),
+    "storage": {
+        "host": "gx10 (eaguiar2015@gx10-c9b9.local)",
+        "lock_dir": "/tmp/model-locks (override: MODEL_LOCK_DIR)",
+        "per_model": "<model>.lock (the flock) + <model>.holder (seat|pid|utc|command)",
+        "tool": "~/bin/model-lock",
+        "windows": "nothing is stored on Windows; this client leases remotely",
+    },
+    "linux_commands": [
+        "model-lock status",
+        "model-lock try  <model> -- <cmd>    # non-blocking, exit 75 if held",
+        "model-lock run  <model> [-w N] -- <cmd>",
+    ],
+    "windows_commands": [
+        "python maintenance/model_lock.py status",
+        "python maintenance/model_lock.py call <model> \"prompt\" [--max-tokens N] [--wait N]",
+        "python maintenance/model_lock.py run  <model> -- <remote command>",
+        "python maintenance/model_lock.py reference [--json] [--no-live]",
+    ],
+    "models": {
+        "arith": "127.0.0.1:8081 - qwen3-4b-instruct-q4km + 2 arithmetic LoRAs, 32768 ctx",
+        "draft": "127.0.0.1:8082 - qwen3-4b-q4_k_m + 0.6b speculative draft, 4096 ctx only",
+        "<ollama tag>": "192.168.2.52:11434 - tag must match exactly (e.g. granite4:micro)",
+    },
+    "reachability": ("8081/8082 are loopback-only on gx10: tunnel with "
+                     "ssh -L 8081:127.0.0.1:8081 eaguiar2015@gx10-c9b9.local before calling from elsewhere"),
+    "exit_codes": {"0": "success", "75": "model already held - nothing was sent (retry another model or --wait)",
+                   "1": "the remote call itself failed", "2": "bad usage / unknown model"},
+    "docs": "docs/local-ai/ in eltonaguiar/hermesm",
+}
+
+
+def _live_status():
+    if not shutil.which("ssh"):
+        return {"ok": False, "error": "ssh not on PATH"}
+    try:
+        rc, out, err = run_remote('~/bin/model-lock status 2>&1 || echo "model-lock not installed"', timeout=25)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "gx10 did not answer within 25s"}
+    return {"ok": rc == 0, "rc": rc, "output": (out or err or "").strip().splitlines()}
+
+
+def cmd_reference(a) -> int:
+    live = None if a.no_live else _live_status()
+    if a.json:
+        body = dict(REFERENCE)
+        body["live_status"] = live
+        print(json.dumps(body, indent=1))
+        return 0
+    print("MODEL-LOCK - one lease per local model on gx10\n")
+    print("WHAT  " + REFERENCE["what"])
+    print("HOW   " + REFERENCE["mechanism"] + "\n")
+    st = REFERENCE["storage"]
+    print("WHERE STORED")
+    print("  host      %s" % st["host"])
+    print("  lock dir  %s" % st["lock_dir"])
+    print("  per model %s" % st["per_model"])
+    print("  tool      %s" % st["tool"])
+    print("  windows   %s\n" % st["windows"])
+    print("LINUX COMMANDS (on gx10)")
+    for c in REFERENCE["linux_commands"]:
+        print("  " + c)
+    print("\nWINDOWS / THIS CLIENT")
+    for c in REFERENCE["windows_commands"]:
+        print("  " + c)
+    print("\nMODELS AND ENDPOINTS")
+    for m, d in REFERENCE["models"].items():
+        print("  %-12s %s" % (m, d))
+    print("  note: " + REFERENCE["reachability"])
+    print("\nEXIT CODES")
+    for k, v in REFERENCE["exit_codes"].items():
+        print("  %-3s %s" % (k, v))
+    print("\nDOCS  " + REFERENCE["docs"])
+    if live is not None:
+        print("\nLIVE STATUS (right now, from gx10)")
+        if live.get("ok"):
+            for ln in live.get("output", []):
+                print("  " + ln)
+        else:
+            print("  unavailable: %s" % live.get("error", "rc=%s" % live.get("rc")))
+            for ln in live.get("output", [])[:4]:
+                print("  " + ln)
+    return 0
+
+
+
 def _lease_wrap(model: str, wait: int, command: str) -> str:
     return ('MODEL_LOCK_SEAT=%s ~/bin/model-lock run %s %s -- %s'
             % (SEAT, model.replace("/", "_"), ("-w %d" % wait) if wait > 0 else "-w 0", command))
@@ -141,6 +233,11 @@ def main(argv=None) -> int:
     s = sub.add_parser("status", help="who holds which model right now")
     s.set_defaults(func=cmd_status)
 
+    f = sub.add_parser("reference", help="the model-lock reference: storage, commands, endpoints, live status")
+    f.add_argument("--json", action="store_true", help="machine-readable output")
+    f.add_argument("--no-live", action="store_true", help="skip the live status query")
+    f.set_defaults(func=cmd_reference)
+
     c = sub.add_parser("call", help="one chat completion, under the lease")
     c.add_argument("model")
     c.add_argument("prompt")
@@ -159,7 +256,7 @@ def main(argv=None) -> int:
     r.set_defaults(func=cmd_run)
 
     a = p.parse_args(argv)
-    if not shutil.which("ssh"):
+    if a.verb != "reference" and not shutil.which("ssh"):
         raise SystemExit("ssh is not on PATH")
     return a.func(a)
 

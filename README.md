@@ -71,6 +71,8 @@ hermesm ai --json --no-remote   # machine-readable, this box only
 python maintenance/model_lock.py status            # who holds which gx10 model right now
 python maintenance/model_lock.py call arith "..."  # gx10:8081 under a lease; exit 75 if busy
 python maintenance/model_lock.py call granite4:micro "..."   # any Ollama tag via :11434
+python maintenance/model_lock.py reference         # the reference: storage, commands, endpoints + live status
+hermesm model-lock [reference|status] [--json] [--no-live]   # same, from the menu
 hermesm freeze status           # FreezeWatch collector + snapshot task state, CSV freshness
 hermesm freeze start            # start the FreezeWatch performance collector
 hermesm freeze stop             # stop the FreezeWatch performance collector
