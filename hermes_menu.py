@@ -811,44 +811,100 @@ def show_how_it_works():
 
 
 def gx10_offload_menu():
-    """Explain how to offload agent work from Windows to the gx10 Linux box."""
-    print("\n" + "=" * 60)
-    print("  GX10 OFFLOAD (Windows -> gx10 Linux)")
-    print("=" * 60)
-    print("  Host: gx10-c9b9 = 192.168.2.52, user eaguiar2015 (aarch64 Ubuntu)")
-    print("  agy 1.6.4 is installed on gx10. Bare `agy` is UNAUTHENTICATED there;")
-    print("  use the BYOK gateway binary ~/.local/bin/agy-litellm")
-    print("  (litellm-4000.service, 40 models). VERIFIED working 2026-12-28.")
-    print("")
-    print("  Why offload: gx10 has the GPU/models and runs the gateway, so long")
-    print("  agent tasks cost this Windows box nothing.")
-    print("")
-    print("  Direct run (prompt via stdin - never -p \"...\" from PowerShell,")
-    print("  nested quotes get mangled):")
-    print("    ssh eaguiar2015@192.168.2.52 '~/.local/bin/agy-litellm < /tmp/prompt.txt'")
-    print("")
-    print("  Non-interactive SSH does NOT source ~/.profile, so the agy shim is")
-    print("  not on PATH - always call ~/.local/bin/agy-litellm by full path.")
-    print("")
-    print("-" * 60)
-    print("  PASTE-ABLE PROMPT FOR AI AGENTS")
-    print("-" * 60)
-    prompt = (
-        "Offload this task to the gx10 Linux box instead of running it locally.\n"
-        "1. Write your full task prompt to prompt.txt in the workspace.\n"
-        "2. Copy it over:  scp prompt.txt eaguiar2015@192.168.2.52:/tmp/prompt.txt\n"
-        "3. Run it there:  ssh eaguiar2015@192.168.2.52 '~/.local/bin/agy-litellm < /tmp/prompt.txt'\n"
-        "4. For parallel work, copy several prompt files (prompt_1.txt, prompt_2.txt, ...) and run\n"
-        "   them concurrently on gx10, then scp the outputs back.\n"
-        "Notes: use the FULL path ~/.local/bin/agy-litellm (bare `agy` is unauthenticated on gx10,\n"
-        "and non-interactive SSH does not source ~/.profile). Pipe prompts via stdin -\n"
-        "never pass -p \"...\" from PowerShell, nested quotes get mangled. The gateway is\n"
-        "litellm-4000.service with 40 models. If SSH is refused, verify reachability with\n"
-        "ping 192.168.2.52 first."
-    )
-    print(prompt)
-    print("-" * 60)
-    input("\nPress Enter to return to menu...")
+    """GX10 offload hub: agy swarm dispatch, browser tasks, login help, prompts."""
+    sections = [
+        ("1", "Facts + traps (relays, browsers, no BrowserOS)", [
+            "gx10: 192.168.2.52 (LAN) / 100.125.17.75 (Tailscale), user eaguiar2015",
+            "Windows host Tailscale: 100.71.121.119 (user zerou)",
+            "gx10 runs plain Google Chrome + browse extension. There is NO BrowserOS install.",
+            "Same gx10 Chrome extension is paired to TWO relays at the same time:",
+            "  gx10 relay  127.0.0.1:19988 -> browser browseos-neo-blue (old label), use via SSH only",
+            "  Windows relay 0.0.0.0:19988 (100.71.121.119:19988) -> browser id gx10-prime (GX10_PRIME)",
+            "Both paths work at once. gx10 browse is v0.5.2; agy on gx10 is 1.6.4.",
+            "TRAP: never re-add ssh -L 100.71.121.119:19988:127.0.0.1:19988 (it steals GX10_PRIME).",
+            "TRAP: do not kill the Windows relay on 0.0.0.0:19988, and do not use http://192.168.2.52:19988",
+            "      from another host (relay rejects non-loopback; CLI only uses 127.0.0.1 on its host).",
+        ]),
+        ("2", "Dispatch a gx10 agy swarm", [
+            "ssh -o BatchMode=yes eaguiar2015@192.168.2.52 'python3 ~/.local/bin/agy_swarm.py launch \"TASK\" --name mytask --model freellmapi-auto'",
+            "Long task: scp prompt.txt eaguiar2015@192.168.2.52:/tmp/prompt.txt",
+            "         ssh ... 'python3 ~/.local/bin/agy_swarm.py launch \"$(cat /tmp/prompt.txt)\" --name mytask --model freellmapi-auto'",
+            "ssh ... 'python3 ~/.local/bin/agy_swarm.py list'",
+            "ssh ... 'python3 ~/.local/bin/agy_swarm.py status --lines 40'   | status <ID> --lines 40",
+            "ssh ... 'python3 ~/.local/bin/agy_swarm.py kill <ID|all>'",
+            "Single run: ssh ... '~/.local/bin/agy-litellm < /tmp/prompt.txt'",
+            "State: ~/.agy_swarm_gx10/ on gx10. Parallel: launch several named swarms, poll list.",
+            "Use full paths (~/.local/bin/...) - non-interactive SSH does not source ~/.profile.",
+        ]),
+        ("3", "Drive gx10 browser from Windows (GX10_PRIME)", [
+            "browse status --json",
+            "browse tabs",
+            "timeout 45 browse navigate --browser gx10-prime \"https://chat.qwen.ai/\"",
+            "browse snapshot --tab <TAB>",
+            "timeout 20 browse eval --tab <TAB> --expression 'JSON.stringify(document.body.innerText.slice(0,1000))'",
+            "browse fill <ref> \"your message\" --tab <TAB>",
+            "timeout 10 browse press Enter --tab <TAB>",
+            "browse eval --tab <TAB> --expression 'JSON.stringify(document.body.innerText.slice(-2000))'",
+            "browse tabs close --tab <TAB>",
+            "Always pass --browser gx10-prime on navigate and --tab <TAB> on later calls.",
+            "Use timeout on navigate/eval. eval must return JSON. Re-snapshot after page change.",
+        ]),
+        ("4", "Drive gx10 relay browser over SSH (browseos-neo-blue)", [
+            "ssh -o BatchMode=yes eaguiar2015@192.168.2.52 'export PATH=$HOME/.local/bin:$PATH; timeout 45 browse navigate --browser browseos-neo-blue \"URL\"'",
+            "ssh -o BatchMode=yes eaguiar2015@192.168.2.52 'export PATH=$HOME/.local/bin:$PATH; timeout 20 browse eval --tab <TAB> --expression \"JSON.stringify(document.body.innerText.slice(0,1000))\"'",
+            "Check first with the same ssh wrapper: browse status --json ; browse tabs",
+        ]),
+        ("5", "Login check + ask user, chat sites, ready prompts", [
+            "Login check before asking a site anything:",
+            "browse eval --tab <TAB> --expression 'JSON.stringify({url:location.href,title:document.title,login:/Sign in|Log in|登录/i.test(document.body.innerText),len:document.body.innerText.length})'",
+            "If login is true or the composer textbox is missing: STOP and ask the user to open",
+            "the site in the gx10 browser and log in there. Do not try to handle passwords.",
+            "Sites: https://chat.qwen.ai/  https://chat.deepseek.com/  https://mimo.mi.com/studio/#/c  https://freellmapi.dev/",
+            "Verified 2026-12-28: Qwen answered a test question; DeepSeek + FreeLLMAPI tabs open. MiMo untested.",
+            "Prompt for an AI chat tab:",
+            "  You are the assistant open in this tab. Answer the question below in plain text.",
+            "  Rules: be short (under 200 words), no markdown tables, and finish with one line that starts with \"SUMMARY:\".",
+            "  QUESTION: <your question here>",
+            "Prompt for a gx10 agy swarm worker:",
+            "  Work only inside <workspace path on gx10>. Do not run git push, do not post anywhere.",
+            "  Task: <one clear task>. Use simple English. Check your result before you report.",
+            "  Report: files changed, exact commands run, what passed, what failed, what is still open.",
+        ]),
+        ("6", "Old single agy-litellm offload prompt (still valid)", [
+            "Offload this task to the gx10 Linux box instead of running it locally.",
+            "1. Write your full task prompt to prompt.txt in the workspace.",
+            "2. Copy it over:  scp prompt.txt eaguiar2015@192.168.2.52:/tmp/prompt.txt",
+            "3. Run it there:  ssh eaguiar2015@192.168.2.52 '~/.local/bin/agy-litellm < /tmp/prompt.txt'",
+            "4. For parallel work, copy prompt_1.txt, prompt_2.txt, ... and run them concurrently",
+            "   on gx10 (or use agy_swarm.py launch), then scp the outputs back.",
+            "Pipe prompts via stdin; never pass -p \"...\" from PowerShell (nested quotes mangle).",
+        ]),
+        ("7", "COMS notes", [
+            "How-to:   notes/kilocode-buffy-gx10-browser-command-20261228",
+            "Correction: notes/kilocode-buffy-gx10-browse-correction-20261228",
+            "Publish:  COMS_BROKER=127.0.0.1 python C:/Users/zerou/diag/coms_pub_safe.py <topic> \"\" <file>",
+        ]),
+    ]
+    while True:
+        print("\n" + "=" * 62)
+        print("  GX10 OFFLOAD: AGY SWARM + BROWSER TASKS")
+        print("=" * 62)
+        for key, title, _ in sections:
+            print("  [%s] %s" % (key, title))
+        print("  [0] Back")
+        print("=" * 62)
+        choice = input("Select an option: ").strip()
+        if choice in ("0", "", "x", "X"):
+            return
+        for key, title, lines in sections:
+            if choice == key:
+                print("\n" + "-" * 62)
+                print("  " + title)
+                print("-" * 62)
+                for line in lines:
+                    print(line)
+                input("\nPress Enter to return...")
+                break
 
 
 def print_menu(title, items):
@@ -3239,7 +3295,7 @@ def main():
             "handler": trading_competition_menu,
         },
         {
-            "label": "GX10 offload - run agent work on the Linux box (paste-able prompt)",
+            "label": "GX10 offload: agy swarm + browser tasks (commands, prompts, login help)",
             "cmd": "ssh eaguiar2015@192.168.2.52 '~/.local/bin/agy-litellm < /tmp/prompt.txt'",
             "handler": gx10_offload_menu,
         },
