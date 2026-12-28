@@ -810,6 +810,47 @@ def show_how_it_works():
     input("\nPress Enter to return to menu...")
 
 
+def gx10_offload_menu():
+    """Explain how to offload agent work from Windows to the gx10 Linux box."""
+    print("\n" + "=" * 60)
+    print("  GX10 OFFLOAD (Windows -> gx10 Linux)")
+    print("=" * 60)
+    print("  Host: gx10-c9b9 = 192.168.2.52, user eaguiar2015 (aarch64 Ubuntu)")
+    print("  agy 1.6.4 is installed on gx10. Bare `agy` is UNAUTHENTICATED there;")
+    print("  use the BYOK gateway binary ~/.local/bin/agy-litellm")
+    print("  (litellm-4000.service, 40 models). VERIFIED working 2026-12-28.")
+    print("")
+    print("  Why offload: gx10 has the GPU/models and runs the gateway, so long")
+    print("  agent tasks cost this Windows box nothing.")
+    print("")
+    print("  Direct run (prompt via stdin - never -p \"...\" from PowerShell,")
+    print("  nested quotes get mangled):")
+    print("    ssh eaguiar2015@192.168.2.52 '~/.local/bin/agy-litellm < /tmp/prompt.txt'")
+    print("")
+    print("  Non-interactive SSH does NOT source ~/.profile, so the agy shim is")
+    print("  not on PATH - always call ~/.local/bin/agy-litellm by full path.")
+    print("")
+    print("-" * 60)
+    print("  PASTE-ABLE PROMPT FOR AI AGENTS")
+    print("-" * 60)
+    prompt = (
+        "Offload this task to the gx10 Linux box instead of running it locally.\n"
+        "1. Write your full task prompt to prompt.txt in the workspace.\n"
+        "2. Copy it over:  scp prompt.txt eaguiar2015@192.168.2.52:/tmp/prompt.txt\n"
+        "3. Run it there:  ssh eaguiar2015@192.168.2.52 '~/.local/bin/agy-litellm < /tmp/prompt.txt'\n"
+        "4. For parallel work, copy several prompt files (prompt_1.txt, prompt_2.txt, ...) and run\n"
+        "   them concurrently on gx10, then scp the outputs back.\n"
+        "Notes: use the FULL path ~/.local/bin/agy-litellm (bare `agy` is unauthenticated on gx10,\n"
+        "and non-interactive SSH does not source ~/.profile). Pipe prompts via stdin -\n"
+        "never pass -p \"...\" from PowerShell, nested quotes get mangled. The gateway is\n"
+        "litellm-4000.service with 40 models. If SSH is refused, verify reachability with\n"
+        "ping 192.168.2.52 first."
+    )
+    print(prompt)
+    print("-" * 60)
+    input("\nPress Enter to return to menu...")
+
+
 def print_menu(title, items):
     print("\n" + "=" * 40)
     print("  " + title)
@@ -3196,6 +3237,11 @@ def main():
             "label": "Trading competition dashboard (OMS-1 feed rebuild / server / status)",
             "cmd": "cd %s && python scripts/build_dashboard_feed.py --season OMS-1  |  python scripts/serve_dashboard.py --rebuild  |  status 127.0.0.1:%d" % (TRADING_COMPETITION_DIR, TRADING_DASHBOARD_PORT),
             "handler": trading_competition_menu,
+        },
+        {
+            "label": "GX10 offload - run agent work on the Linux box (paste-able prompt)",
+            "cmd": "ssh eaguiar2015@192.168.2.52 '~/.local/bin/agy-litellm < /tmp/prompt.txt'",
+            "handler": gx10_offload_menu,
         },
     ]
     run_menu("Hermes Menu", items)
