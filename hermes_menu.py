@@ -3445,9 +3445,20 @@ def game_start(demo=False, extra=None):
     if not os.path.isfile(exe):
         exe = sys.executable
     cmd = [exe, bridge] + (["--demo"] if demo else []) + list(extra or [])
+    env = os.environ.copy()
+    if not demo and "--user" not in cmd and not env.get("TIKTOK_USER"):
+        # read the account from a local config file (never hardcode a username in this repo)
+        cfg = os.path.join(os.path.expanduser("~"), ".tiktok_live_user")
+        try:
+            with open(cfg, encoding="utf-8") as f:
+                user = f.read().strip()
+            if user:
+                env["TIKTOK_USER"] = user
+        except OSError:
+            pass
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        proc = subprocess.Popen(cmd, cwd=GAME_DIR, creationflags=flags,
+        proc = subprocess.Popen(cmd, cwd=GAME_DIR, creationflags=flags, env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as exc:
         print("failed to start the game: %s" % exc)
