@@ -3104,6 +3104,18 @@ def main():
                 print("  discard <session> [--admission <id>] [--yes]  clear unknown_execution fenced admission")
                 print("  prune   <days> [--yes]                  delete ended sessions older than N days")
                 raise SystemExit(2)
+        if command in ("game", "overlay", "tiktok-game"):
+            sub = args[1].strip().lower() if len(args) > 1 else ""
+            if sub == "start":
+                raise SystemExit(0 if game_start() else 1)
+            if sub == "stop":
+                raise SystemExit(0 if game_stop() else 1)
+            if sub == "status":
+                raise SystemExit(0 if game_status() else 1)
+            if sub == "demo":
+                raise SystemExit(0 if game_start(demo=True) else 1)
+            print("usage: hermesm game {start|stop|status|demo}")
+            raise SystemExit(2)
         if command in ("hub", "ui", "gui"):
             return run_hub()
         if command in ("dashboard", "dash"):
@@ -3299,6 +3311,11 @@ def main():
             "cmd": "ssh eaguiar2015@192.168.2.52 '~/.local/bin/agy-litellm < /tmp/prompt.txt'",
             "handler": gx10_offload_menu,
         },
+        {
+            "label": "TikTok LIVE game overlay (start / stop / status / demo)",
+            "cmd": "hermesm game {start|stop|status|demo}",
+            "handler": game_menu,
+        },
     ]
     run_menu("Hermes Menu", items)
 
@@ -3385,6 +3402,107 @@ def wsl_shutdown_menu():
     """Menu wrapper: check WSL and offer to shut it down."""
     wsl_shutdown(interactive_prompt=True)
     input("\nPress Enter to return to menu...")
+
+
+GAME_DIR = os.path.join(os.path.expanduser("~"), "repos", "tiktok-live-game")
+GAME_PORT = 8000
+
+
+def _game_running():
+    try:
+        with socket.create_connection(("127.0.0.1", GAME_PORT), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+def game_start(demo=False):
+    """Start the TikTok LIVE overlay bridge (trivia by default) in the background."""
+    if _game_running():
+        print("game already running on http://localhost:%d/" % GAME_PORT)
+        return True
+    bridge = os.path.join(GAME_DIR, "bridge.py")
+    if not os.path.isfile(bridge):
+        print("Missing: %s" % bridge)
+        return False
+    exe = os.path.join(GAME_DIR, ".venv", "Scripts", "python.exe")
+    if not os.path.isfile(exe):
+        exe = sys.executable
+    cmd = [exe, bridge] + (["--demo"] if demo else [])
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.Popen(cmd, cwd=GAME_DIR, creationflags=flags,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        print("failed to start the game: %s" % exc)
+        return False
+    try:
+        with open(os.path.join(GAME_DIR, "bridge.pid"), "w") as f:
+            f.write(str(proc.pid))
+    except OSError:
+        pass
+    time.sleep(4)
+    ok = _game_running()
+    print(("started" if ok else "started pid %d but port %d is not listening yet" % (proc.pid, GAME_PORT))
+          + " - pid %d" % proc.pid)
+    print("overlay: http://localhost:%d/" % GAME_PORT)
+    return ok
+
+
+def game_stop():
+    """Stop every running overlay bridge process."""
+    try:
+        with open(os.path.join(GAME_DIR, "bridge.pid")) as f:
+            pid = int(f.read().strip())
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    except (OSError, ValueError):
+        pass
+    ps = ("Get-CimInstance Win32_Process -Filter \"name='python.exe'\" | "
+          "Where-Object { $_.CommandLine -match 'bridge' } | "
+          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+    try:
+        os.remove(os.path.join(GAME_DIR, "bridge.pid"))
+    except OSError:
+        pass
+    time.sleep(1)
+    ok = not _game_running()
+    print("game stopped" if ok else "could not confirm the stop - port %d still listening" % GAME_PORT)
+    return ok
+
+
+def game_status():
+    running = _game_running()
+    print("game bridge: %s  (overlay http://localhost:%d/)" % ("RUNNING" if running else "stopped", GAME_PORT))
+    return running
+
+
+def game_menu():
+    """TikTok LIVE overlay game: start, stop, status, demo."""
+    while True:
+        running = _game_running()
+        print("\n-- TikTok LIVE game (overlay) --  currently %s" % ("RUNNING" if running else "stopped"))
+        print("  [1] start        [2] stop")
+        print("  [3] status       [4] start in demo mode")
+        print("  [0] back")
+        try:
+            choice = input("Choice: ").strip()
+        except EOFError:
+            return
+        if choice in ("0", ""):
+            return
+        if choice == "1":
+            game_start()
+        elif choice == "2":
+            game_stop()
+        elif choice == "3":
+            game_status()
+        elif choice == "4":
+            game_start(demo=True)
+        else:
+            print("Invalid input.")
+            continue
+        input("\nPress Enter to return...")
 
 
 def freeze_menu():
