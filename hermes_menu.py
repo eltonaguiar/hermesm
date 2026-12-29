@@ -3104,17 +3104,32 @@ def main():
                 print("  discard <session> [--admission <id>] [--yes]  clear unknown_execution fenced admission")
                 print("  prune   <days> [--yes]                  delete ended sessions older than N days")
                 raise SystemExit(2)
+        if command in ("live-studio", "livestudio", "tiktok-live-studio"):
+            sub = args[1].strip().lower() if len(args) > 1 else "restart"
+            if sub == "restart":
+                raise SystemExit(0 if tiktok_live_studio_restart() else 1)
+            if sub == "stop" or sub == "kill":
+                raise SystemExit(0 if tiktok_live_studio_stop() else 1)
+            if sub == "start":
+                raise SystemExit(0 if tiktok_live_studio_start() else 1)
+            if sub == "status":
+                n = tiktok_live_studio_count()
+                print("TikTok LIVE Studio processes running: %d" % n)
+                raise SystemExit(0 if n > 0 else 1)
+            print("usage: hermesm live-studio [restart|stop|start|status]")
+            raise SystemExit(2)
         if command in ("game", "overlay", "tiktok-game"):
             sub = args[1].strip().lower() if len(args) > 1 else ""
             if sub == "start":
-                raise SystemExit(0 if game_start() else 1)
+                raise SystemExit(0 if game_start(extra=args[2:]) else 1)
             if sub == "stop":
                 raise SystemExit(0 if game_stop() else 1)
             if sub == "status":
                 raise SystemExit(0 if game_status() else 1)
             if sub == "demo":
-                raise SystemExit(0 if game_start(demo=True) else 1)
-            print("usage: hermesm game {start|stop|status|demo}")
+                raise SystemExit(0 if game_start(demo=True, extra=args[2:]) else 1)
+            print("usage: hermesm game start [--game trivia|triviaplus|guessword|chess|boss] [--rounds N] [--mode speed|timed]")
+            print("       hermesm game stop | status | demo [bridge args]")
             raise SystemExit(2)
         if command in ("hub", "ui", "gui"):
             return run_hub()
@@ -3416,8 +3431,9 @@ def _game_running():
         return False
 
 
-def game_start(demo=False):
-    """Start the TikTok LIVE overlay bridge (trivia by default) in the background."""
+def game_start(demo=False, extra=None):
+    """Start the TikTok LIVE overlay bridge (trivia by default) in the background.
+    `extra` is passed straight to bridge.py, e.g. ['--game', 'chess', '--rounds', '10', '--mode', 'timed']."""
     if _game_running():
         print("game already running on http://localhost:%d/" % GAME_PORT)
         return True
@@ -3428,7 +3444,7 @@ def game_start(demo=False):
     exe = os.path.join(GAME_DIR, ".venv", "Scripts", "python.exe")
     if not os.path.isfile(exe):
         exe = sys.executable
-    cmd = [exe, bridge] + (["--demo"] if demo else [])
+    cmd = [exe, bridge] + (["--demo"] if demo else []) + list(extra or [])
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.Popen(cmd, cwd=GAME_DIR, creationflags=flags,
@@ -3478,12 +3494,14 @@ def game_status():
 
 
 def game_menu():
-    """TikTok LIVE overlay game: start, stop, status, demo."""
+    """TikTok LIVE overlay game: start, stop, status, demo, LIVE Studio restart."""
     while True:
         running = _game_running()
         print("\n-- TikTok LIVE game (overlay) --  currently %s" % ("RUNNING" if running else "stopped"))
         print("  [1] start        [2] stop")
         print("  [3] status       [4] start in demo mode")
+        print("  [5] terminate all TikTok LIVE Studio instances and start again")
+        print("  [6] terminate all TikTok LIVE Studio instances only")
         print("  [0] back")
         try:
             choice = input("Choice: ").strip()
@@ -3499,10 +3517,65 @@ def game_menu():
             game_status()
         elif choice == "4":
             game_start(demo=True)
+        elif choice == "5":
+            tiktok_live_studio_restart()
+        elif choice == "6":
+            tiktok_live_studio_stop()
         else:
             print("Invalid input.")
             continue
         input("\nPress Enter to return...")
+
+
+TIKTOK_LIVE_STUDIO_LAUNCHER = r"C:\Program Files\TikTok LIVE Studio\TikTok LIVE Studio Launcher.exe"
+
+
+def tiktok_live_studio_count():
+    """How many TikTok LIVE Studio processes are running (0 if none)."""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-Process 'TikTok LIVE Studio' -ErrorAction SilentlyContinue | Measure-Object).Count"],
+            capture_output=True, text=True, timeout=30)
+        return int((out.stdout or "").strip() or 0)
+    except Exception:
+        return 0
+
+
+def tiktok_live_studio_stop():
+    """Terminate every TikTok LIVE Studio instance (Electron spawns many child processes)."""
+    before = tiktok_live_studio_count()
+    ps = ("Get-Process -Name 'TikTok LIVE Studio','TikTok LIVE Studio Launcher' "
+          "-ErrorAction SilentlyContinue | Stop-Process -Force")
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, timeout=60)
+    time.sleep(2)
+    after = tiktok_live_studio_count()
+    print("TikTok LIVE Studio: %d processes before, %d after" % (before, after))
+    return after == 0
+
+
+def tiktok_live_studio_start():
+    """Launch TikTok LIVE Studio via its launcher."""
+    launcher = TIKTOK_LIVE_STUDIO_LAUNCHER
+    if not os.path.isfile(launcher):
+        print("Missing: %s" % launcher)
+        return False
+    try:
+        subprocess.Popen([launcher], close_fds=True)
+    except Exception as exc:
+        print("failed to launch TikTok LIVE Studio: %s" % exc)
+        return False
+    time.sleep(4)
+    n = tiktok_live_studio_count()
+    print("TikTok LIVE Studio launched - %d processes running" % n)
+    return n > 0
+
+
+def tiktok_live_studio_restart():
+    """Terminate all TikTok LIVE Studio instances and start it again."""
+    print("\n-- Restarting TikTok LIVE Studio (kill all + start) --")
+    tiktok_live_studio_stop()
+    return tiktok_live_studio_start()
 
 
 def freeze_menu():
