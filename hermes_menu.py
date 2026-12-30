@@ -2540,6 +2540,16 @@ def _hub_sections():
             _hub_entry("Provider / model / auth status", "capture", ["status"]),
             _hub_entry("Disk report (HERMES_HOME size, ~90s)", "capture", ["disk"]),
         ]),
+        ("Free models", [
+            _hub_entry("Free models: list (OpenCode + KiloCode /models)", "capture", ["free-models", "list", "all"],
+                       "Free model ids from each provider's /models endpoint (no completions)."),
+            _hub_entry("Free models: probe all (10 s cooldown)", "capture", ["free-models", "probe", "all"],
+                       "Calls each free model with a tiny prompt; shows AVAILABLE / EXHAUSTED / RATE_LIMITED."),
+            _hub_entry("Free models: find first working (10 s cooldown)", "capture", ["free-models", "find", "all"],
+                       "Calls free models one by one and stops at the first confirmed working one."),
+            _hub_entry("OpenCode free models: probe each", "capture", ["free-models", "probe", "opencode"]),
+            _hub_entry("KiloCode free models: probe each", "capture", ["free-models", "probe", "kilocode"]),
+        ]),
         ("Local AI", [
             _hub_entry("Local AI status (Windows + Linux: ports, models, busy, last seen)", "capture", ["ai"],
                        "Local model servers on this machine and on gx10, what each serves and whether it is busy."),
@@ -3045,6 +3055,9 @@ def main():
         if command in ("pi-models", "pi-health", "pimodels"):
             script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance", "pi_model_health.py")
             raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
+        if command in ("free-models", "freemodels", "free-model-capacity", "fm"):
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance", "free_models.py")
+            raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
         if command in ("update-doctor", "updatedoctor", "update-doc"):
             script = _local_script("update_doctor.py")
             raise SystemExit(subprocess.run([sys.executable, script] + args[1:]).returncode)
@@ -3164,6 +3177,10 @@ def main():
             print("                         sealed Store payload requires vendor artifact rebuild)")
             print("  venv-sync --fix        attempt in-place sync on the dev checkout")
             print("  status                 active model/provider, retention, state.db size, auth list")
+            print("  free-models [list|probe|find] [opencode|kilocode|all] [--cooldown N]")
+            print("                         list = free models from /models; probe = call each with")
+            print("                         a 10 s cooldown; find = first working free model")
+            print("                         (OpenCode Zen + KiloCode; stop at first confirmed working)")
             print("  doctor                 run hermes doctor (4-6 min, buffered output)")
             print("  pm-doctor [--repair]   re-hash installed PM tools vs recorded digests")
             print("                         (read-only; --repair evicts corrupt uv cache entries)")
@@ -3330,6 +3347,16 @@ def main():
             "label": "TikTok LIVE game overlay (start / stop / status / demo)",
             "cmd": "hermesm game {start|stop|status|demo}",
             "handler": game_menu,
+        },
+        {
+            "label": "Free models list only (OpenCode + KiloCode /models, fast)",
+            "cmd": "hermesm free-models list all",
+            "handler": free_models_list_menu,
+        },
+        {
+            "label": "Free models available (OpenCode Zen + KiloCode): probe each / find one that works",
+            "cmd": "hermesm free-models [list|probe|find] [opencode|kilocode|all] [--cooldown 10]",
+            "handler": free_models_menu,
         },
     ]
     run_menu("Hermes Menu", items)
@@ -3710,6 +3737,54 @@ def local_ai_status_menu():
         except Exception as exc:
             print("failed to run ai_status.py: %s" % exc)
     input("\nPress Enter to return to menu...")
+
+
+def free_models_list_menu():
+    """Quick free model list from the OpenCode + KiloCode catalogues (no completions)."""
+    script = _local_script("free_models.py")
+    if not os.path.isfile(script):
+        print("Missing: %s" % script)
+        input("\nPress Enter to return to menu...")
+        return
+    try:
+        subprocess.run([sys.executable, script, "list", "all"], timeout=120)
+    except Exception as exc:
+        print("failed to run free_models.py: %s" % exc)
+    input("\nPress Enter to return to menu...")
+
+
+def free_models_menu():
+    """Free models: list from /models, probe each with a 10 s cooldown, or find the first working one."""
+    script = _local_script("free_models.py")
+    if not os.path.isfile(script):
+        print("Missing: %s" % script)
+        input("\nPress Enter to return to menu...")
+        return
+    while True:
+        print("\n-- Free models (OpenCode Zen + KiloCode): which free models work now? --")
+        print("1) List free models from /models (fast, no completions)")
+        print("2) Probe every free model (10 s cooldown between calls)")
+        print("3) Find a working free model (10 s cooldown; stops on the first that works)")
+        print("4) Probe OpenCode free models only")
+        print("5) Probe KiloCode free models only")
+        print("0) Back")
+        try:
+            choice = input("Choice: ").strip()
+        except EOFError:
+            return
+        if choice in ("0", ""):
+            return
+        extra = {"1": ["list", "all"], "2": ["probe", "all"],
+                 "3": ["find", "all"], "4": ["probe", "opencode"],
+                 "5": ["probe", "kilocode"]}.get(choice)
+        if not extra:
+            print("Invalid.")
+            continue
+        try:
+            subprocess.run([sys.executable, script] + extra, timeout=1800)
+        except Exception as exc:
+            print("failed to run free_models.py: %s" % exc)
+        input("\nPress Enter to return...")
 
 
 def model_lock_menu():

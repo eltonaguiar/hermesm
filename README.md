@@ -26,6 +26,7 @@ machine; see Restore below.
   `gx10_ask.sh` wrapper, archived `omp` skill. |
 | `maintenance/ai_status.py` | Local AI status across Windows and the Linux box: ports/base URLs/providers, loaded models, GPU util+power, BUSY/IDLE, and a last-seen-busy state file (`%LOCALAPPDATA%\hermesm\ai_status_state.json`). |
 | `maintenance/health_snapshot.py` | Read-only health snapshot (~10 s): store size, huge sessions, mutex/lock warnings, bounded scratch size. |
+| `maintenance/free_models.py` | Free model availability for OpenCode Zen free models and KiloCode gateway free models: `list` from `/models`, `probe` each with a 10 s cooldown, `find` the first working one (stops at first success). Shows AVAILABLE / EXHAUSTED / RATE_LIMITED / NEEDS_LOGIN / TIMEOUT per model. |
 | `maintenance/update_doctor.py` | Is an update stuck or owed? Last hand-off stage, update marker, the running completion child and its py-spy stack, install-stamp vs HEAD. `--fix` performs the recovery. |
 | `maintenance/disk_report.py` | Bounded size report for `HERMES_HOME` (time budget, so it never hangs), plus `--prune-scratch N` and `--pm-gc`, both dry-run until `--apply`. |
 | `maintenance/hermes_maintenance.ps1` | Tiered archive (cron/subagent > 2 d, kanban > 3 d, rest > 7 d), optional prune, `sessions optimize` with the gateway guard paused, then a snapshot. |
@@ -68,6 +69,9 @@ hermesm coms-note <topic>       # read one COMS note
 hermesm coms-check              # COMS health / error check (broker + counts)
 hermesm ai                      # local AI status: Windows + Linux, ports, models, busy, last seen
 hermesm ai --json --no-remote   # machine-readable, this box only
+hermesm free-models list opencode    # list OpenCode free models from /models (no completions)
+hermesm free-models probe all        # call each OpenCode + KiloCode free model (10 s cooldown)
+hermesm free-models find kilocode    # call free models, stop at the first one that works
 python maintenance/model_lock.py status            # who holds which gx10 model right now
 python maintenance/model_lock.py call arith "..."  # gx10:8081 under a lease; exit 75 if busy
 python maintenance/model_lock.py call granite4:micro "..."   # any Ollama tag via :11434
