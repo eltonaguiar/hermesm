@@ -62,7 +62,7 @@ PROBE_PROMPT = "reply with OK"
 PROBE_MAX_TOKENS = 64
 RETRY_MAX_TOKENS = 128
 DEFAULT_COOLDOWN = 10.0
-DEFAULT_TIMEOUT = 30.0
+DEFAULT_TIMEOUT = 15.0
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 
@@ -100,6 +100,18 @@ def _opencode_exe():
     return w or "opencode"
 
 
+PREFERRED_OPENCODE = ("iceman-free",)
+
+
+def _sort_opencode(rows):
+    """iceman-free first (known-good probe target for debugging), then alphabetical."""
+    def key(r):
+        mid = r["id"]
+        return (PREFERRED_OPENCODE.index(mid) if mid in PREFERRED_OPENCODE
+                else len(PREFERRED_OPENCODE), mid)
+    return sorted(rows, key=key)
+
+
 def list_opencode(timeout=DEFAULT_TIMEOUT):
     """Free chat models from `opencode models` (lines starting with opencode/)."""
     out = []
@@ -114,7 +126,7 @@ def list_opencode(timeout=DEFAULT_TIMEOUT):
                     mid = line.split("/", 1)[1]
                     out.append({"id": mid, "name": mid})
             if out:
-                return sorted(out, key=lambda x: x["id"])
+                return _sort_opencode(out)
     except Exception:
         pass
     # Fallback: the public catalogue (works when the CLI is missing).
@@ -128,7 +140,7 @@ def list_opencode(timeout=DEFAULT_TIMEOUT):
         in_price = (cost.get("input") or {}).get("price", 1)
         if out_price == 0 and in_price == 0:
             out.append({"id": m["id"], "name": m.get("name") or m["id"]})
-    return sorted(out, key=lambda x: x["id"])
+    return _sort_opencode(out)
 
 
 def list_kilocode(timeout=DEFAULT_TIMEOUT):
@@ -152,6 +164,21 @@ def list_kilocode(timeout=DEFAULT_TIMEOUT):
 
 # ------------------------------------------------------------------ opencode probe (CLI)
 
+def _kill_tree(p):
+    """Stop a probe process and its children (the opencode CLI spawns helpers)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                           capture_output=True, timeout=10, creationflags=NO_WINDOW)
+            return
+    except Exception:
+        pass
+    try:
+        p.kill()
+    except Exception:
+        pass
+
+
 def probe_opencode(model_id: str, timeout=DEFAULT_TIMEOUT):
     exe = _opencode_exe()
     cmd = [exe, "run", "--format", "json", "--archived",
@@ -159,6 +186,7 @@ def probe_opencode(model_id: str, timeout=DEFAULT_TIMEOUT):
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
+    timed_out = False
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
@@ -167,13 +195,16 @@ def probe_opencode(model_id: str, timeout=DEFAULT_TIMEOUT):
         try:
             out, _ = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            p.kill()
-            out, _ = p.communicate()
-            return "TIMEOUT", "no answer in %ss" % timeout, None
+            _kill_tree(p)
+            try:
+                out, _ = p.communicate(timeout=10)
+            except Exception:
+                out = ""
+            timed_out = True
     except Exception as exc:
         return "UNKNOWN", str(exc)[:160], None
 
-    texts, free_limit, other_err = [], None, None
+    texts, free_limit, other_err, retry_info = [], None, None, None
     for line in (out or "").splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -187,6 +218,14 @@ def probe_opencode(model_id: str, timeout=DEFAULT_TIMEOUT):
             t = ((ev.get("part") or {}).get("text") or "").strip()
             if t:
                 texts.append(t)
+        elif etype == "retry":
+            err = ev.get("error") or {}
+            kind = str(err.get("type") or "")
+            msg = str(err.get("message") or "")
+            ra_ms = err.get("retryAfterMs")
+            retry_info = (kind, msg, ra_ms)
+            if "free-limit" in kind or "Free usage limit" in msg:
+                free_limit = msg or kind
         elif etype == "error":
             err = ev.get("error") or {}
             data = err.get("data") if isinstance(err.get("data"), dict) else {}
@@ -202,11 +241,18 @@ def probe_opencode(model_id: str, timeout=DEFAULT_TIMEOUT):
         return "EXHAUSTED", "FreeUsageLimitError", None
     if other_err:
         low = other_err.lower()
-        if "model" in low and ("not found" in low or "unavailable" in low):
-            return "UNKNOWN", other_err, None
+        if "rate-limit" in low or "overloaded" in low or "429" in low:
+            return "RATE_LIMITED", other_err, None
         if "auth" in low or "expired" in low:
             return "AUTH_ERROR", other_err, None
         return "UNKNOWN", other_err, None
+    if timed_out:
+        if retry_info:
+            kind, msg, ra_ms = retry_info
+            retry = str(round(ra_ms / 1000.0)) if isinstance(ra_ms, (int, float)) else None
+            detail = ("retrying: " + msg)[:120] if msg else "retrying"
+            return "RATE_LIMITED", detail, retry
+        return "TIMEOUT", "no answer in %gs" % timeout, None
     return "UNKNOWN", "no text event (rc=%s)" % p.returncode, None
 
 
@@ -301,6 +347,46 @@ def cmd_list(provider, timeout):
     return result
 
 
+def _wait_cooldown(seconds):
+    """Show a live cooldown bar so a long wait does not look like a hang."""
+    if seconds <= 0:
+        return
+    if not sys.stdout.isatty():
+        print("  (cooldown %gs)" % seconds, flush=True)
+        time.sleep(seconds)
+        return
+    t0 = time.time()
+    width = 20
+    while True:
+        left = seconds - (time.time() - t0)
+        if left <= 0:
+            break
+        done = int((seconds - left) / seconds * width)
+        bar = "#" * done + "-" * (width - done)
+        sys.stdout.write("\r  waiting [%s] %4.1fs " % (bar, max(0.0, left)))
+        sys.stdout.flush()
+        time.sleep(0.2)
+    sys.stdout.write("\r" + " " * 44 + "\r")
+    sys.stdout.flush()
+
+
+def _probe_line(i, n, mid, timeout, fn):
+    """Run one probe with a visible 'probing' line (TTY: overwritten on result)."""
+    label = "  [%d/%d] %-46s" % (i + 1, n, mid)
+    if sys.stdout.isatty():
+        sys.stdout.write(label + " probing (<=%gs)..." % timeout)
+        sys.stdout.flush()
+        try:
+            res = fn()
+        except Exception as exc:
+            res = ("UNKNOWN", str(exc)[:160], None)
+        sys.stdout.write("\r" + " " * 84 + "\r")
+        sys.stdout.flush()
+        return res
+    print(label + " probing (<=%gs)..." % timeout, flush=True)
+    return fn()
+
+
 def cmd_probe(provider, cooldown, timeout):
     rows = []
     for prov in (["opencode", "kilocode"] if provider == "all" else [provider]):
@@ -317,17 +403,19 @@ def cmd_probe(provider, cooldown, timeout):
                 print("  (API-key gateway path; the Kilo Code app account can still")
                 print("   show 'Free model usage limit reached' when its free quota is spent)")
         key = os.environ.get("KILOCODE_API_KEY", "")
+        n = len(models)
         for i, m in enumerate(models):
             if i > 0 and cooldown > 0:
-                time.sleep(cooldown)
+                _wait_cooldown(cooldown)
             if prov == "opencode":
-                status, detail, retry = probe_opencode(m["id"], timeout)
+                fn = lambda mid=m["id"]: probe_opencode(mid, timeout)
             else:
-                status, detail, retry = probe_kilo(m["id"], key, timeout)
+                fn = lambda mid=m["id"]: probe_kilo(mid, key, timeout)
+            status, detail, retry = _probe_line(i, n, m["id"], timeout, fn)
             rows.append({"provider": prov, "model": m["id"], "status": status,
                          "detail": detail, "retry": retry})
             tail = ("  " + _fmt_retry(retry)) if retry else ""
-            msg = ("  %-46s %-12s %s" % (m["id"], status, detail[:66])).rstrip()
+            msg = ("  [%d/%d] %-46s %-12s %s" % (i + 1, n, m["id"], status, detail[:60])).rstrip()
             print(msg + tail, flush=True)
     return rows
 
@@ -343,17 +431,19 @@ def cmd_find(provider, cooldown, timeout):
         except Exception as exc:
             print("%s list failed: %s" % (prov, exc))
             continue
-        print("\n== %s: looking for a working free model (%d candidates) ==" % (prov, len(models)))
-        for m in models:
+        n = len(models)
+        print("\n== %s: looking for a working free model (%d candidates) ==" % (prov, n))
+        for i, m in enumerate(models):
             if calls > 0 and cooldown > 0:
-                time.sleep(cooldown)
+                _wait_cooldown(cooldown)
             calls += 1
             if prov == "opencode":
-                status, detail, retry = probe_opencode(m["id"], timeout)
+                fn = lambda mid=m["id"]: probe_opencode(mid, timeout)
             else:
-                status, detail, retry = probe_kilo(m["id"], key, timeout)
+                fn = lambda mid=m["id"]: probe_kilo(mid, key, timeout)
+            status, detail, retry = _probe_line(i, n, m["id"], timeout, fn)
             tail = ("  " + _fmt_retry(retry)) if retry else ""
-            msg = ("  %-46s %-12s %s" % (m["id"], status, detail[:66])).rstrip()
+            msg = ("  [%d/%d] %-46s %-12s %s" % (i + 1, n, m["id"], status, detail[:60])).rstrip()
             print(msg + tail, flush=True)
             if status == "AVAILABLE":
                 print("\n[OK] first working free model: %s/%s" % (prov, m["id"]))
@@ -374,7 +464,7 @@ def main(argv=None):
     ap.add_argument("--cooldown", type=float, default=DEFAULT_COOLDOWN,
                     help="seconds between model calls (default 10)")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
-                    help="per-request timeout seconds (default 30)")
+                    help="per-request timeout seconds (default %g)" % DEFAULT_TIMEOUT)
     ap.add_argument("--json", action="store_true", help="print JSON")
     if argv is None:
         argv = sys.argv[1:]
